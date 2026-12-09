@@ -22,6 +22,7 @@ verify = ["host", "dep:zakuro-cpu"]
 [dependencies]
 recomp-abi = { path = "abi", default-features = false }
 zakuro-cpu = { git = "https://github.com/fearkov/zakuro", optional = true }
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

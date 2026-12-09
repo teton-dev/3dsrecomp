@@ -9,10 +9,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 
+use sha2::{Digest, Sha256};
+
 /// offsets and sizes in NCSD and NCCH headers count these.
 const MEDIA_UNIT: u64 = 0x200;
 const NCCH_HEADER_SIZE: u64 = 0x200;
 const EXEFS_HEADER_SIZE: u64 = 0x200;
+/// the part of the exheader that its hash in the NCCH header covers.
+const EXHEADER_HASHED_SIZE: u64 = 0x400;
 /// the RomFS tables' mark for no entry.
 const NONE: u32 = 0xFFFF_FFFF;
 
@@ -268,6 +272,43 @@ pub struct Title {
     pub romfs: Option<RomFs>,
 }
 
+/// whether a partition flagged with a newer crypto method and no NoCrypto is
+/// plaintext all the same, as some decryptors leave it: every hash stored over
+/// what that method encrypts has to match, the exheader's and the ExeFS
+/// superblock's in the header, .code's in the ExeFS header (.code is under the
+/// newer key) and the RomFS superblock's (all of the RomFS is). a region past
+/// the end of the file (size) does not match, so a bad header cannot make this
+/// read gigabytes.
+fn plaintext(header: &[u8], ncch: u64, size: u64, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, Error>) -> Result<bool, Error> {
+    type Read<'a> = dyn FnMut(u64, usize) -> Result<Vec<u8>, Error> + 'a;
+    fn matches(read: &mut Read, size: u64, offset: u64, len: u64, hash: &[u8]) -> Result<bool, Error> {
+        if len == 0 || offset.checked_add(len).is_none_or(|end| end > size) {
+            return Ok(false);
+        }
+        Ok(Sha256::digest(read(offset, len as usize)?).as_slice() == hash)
+    }
+    let exefs = ncch + u32_at(header, 0x1A0) as u64 * MEDIA_UNIT;
+    if !matches(read, size, ncch + NCCH_HEADER_SIZE, EXHEADER_HASHED_SIZE, &header[0x160..0x180])?
+        || !matches(read, size, exefs, u32_at(header, 0x1A8) as u64 * MEDIA_UNIT, &header[0x1C0..0x1E0])?
+    {
+        return Ok(false);
+    }
+    // ten files, a name, an offset past the header and a size each, and
+    // their hashes at the end of the header, the last file's first
+    let table = read(exefs, EXEFS_HEADER_SIZE as usize)?;
+    let Some(index) = (0..10).find(|&index| ascii(&table[index * 16..index * 16 + 8]) == ".code") else {
+        return Ok(false);
+    };
+    let entry = &table[index * 16..index * 16 + 16];
+    let end = EXEFS_HEADER_SIZE as usize - 32 * index;
+    if !matches(read, size, exefs + EXEFS_HEADER_SIZE + u32_at(entry, 8) as u64, u32_at(entry, 12) as u64, &table[end - 32..end])? {
+        return Ok(false);
+    }
+    let has_romfs = u32_at(header, 0x1B4) != 0 && header[0x18F] & 0x02 == 0;
+    let romfs = ncch + u32_at(header, 0x1B0) as u64 * MEDIA_UNIT;
+    Ok(!has_romfs || matches(read, size, romfs, u32_at(header, 0x1B8) as u64 * MEDIA_UNIT, &header[0x1E0..0x200])?)
+}
+
 impl Title {
     pub fn load(path: impl AsRef<Path>) -> Result<Title, Error> {
         let mut file = File::open(path)?;
@@ -296,9 +337,12 @@ impl Title {
         // crypto method (flags[3]) other than 0 is one of the newer keys;
         // 0 is the original key, which most games use, or a dump decrypted
         // with the flags left as they were, so that one is only called
-        // encrypted when its ExeFS turns out unreadable, below
+        // encrypted when its ExeFS turns out unreadable, below. a newer
+        // method without NoCrypto is still read when its hashes show the
+        // partition is plaintext
         let no_crypto = flags[7] & 0x04 != 0;
-        if !no_crypto && flags[3] != 0 {
+        let size = file.metadata()?.len();
+        if !no_crypto && flags[3] != 0 && !plaintext(&header, ncch, size, &mut |offset, len| read(&mut file, offset, len))? {
             return error("the dump is encrypted, it has to be decrypted first");
         }
         let program_id = u64_at(&header, 0x118);
@@ -605,6 +649,39 @@ pub(crate) mod tests {
         bytes[0x18F] = 0x04;
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(Title::load(&path).err().unwrap().to_string(), "the ExeFS has no .code");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// a plaintext dump left with a newer crypto method and NoCrypto clear
+    /// loads when every stored hash matches, and is still called encrypted
+    /// when .code or the RomFS does not match, as when they really are.
+    #[test]
+    fn a_plaintext_dump_flagged_encrypted_loads_when_its_hashes_match() {
+        let path = rom("flagged", &[1, 2, 3, 4], &[("static.crs", b"crs")]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0x18B] = 1; // crypto method 1
+        bytes[0x18F] = 0; // NoCrypto clear
+        put(&mut bytes, 0x1A8, &1u32.to_le_bytes()); // the ExeFS superblock, its header
+        put(&mut bytes, 0x1B8, &1u32.to_le_bytes()); // the RomFS superblock
+        let romfs = u32_at(&bytes, 0x1B0) as usize * MEDIA_UNIT as usize;
+        bytes.resize(bytes.len().max(romfs + 0x200), 0); // the superblock is a whole block
+        let mut store = |at: usize, from: usize, len: usize| {
+            let hash = Sha256::digest(&bytes[from..from + len]);
+            put(&mut bytes, at, &hash);
+        };
+        store(0x7E0, 0x800, 4); // .code is the ExeFS's first file, so its hash is the header's last
+        store(0x160, 0x200, 0x400);
+        store(0x1C0, 0x600, 0x200);
+        store(0x1E0, romfs, 0x200);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(Title::load(&path).unwrap().code().unwrap(), [1, 2, 3, 4]);
+        for at in [0x800, romfs + 0x10] {
+            let mut encrypted = bytes.clone();
+            encrypted[at] ^= 0xFF;
+            std::fs::write(&path, &encrypted).unwrap();
+            let message = Title::load(&path).err().unwrap().to_string();
+            assert!(message.starts_with("the dump is encrypted"), "{at:#x}: {message}");
+        }
         std::fs::remove_file(path).unwrap();
     }
 
