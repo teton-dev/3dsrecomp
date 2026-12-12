@@ -166,7 +166,7 @@ fn port(path: &str, dir: &Path, options: &Options) {
         });
     let (title, code) = (&generated.title, &generated.dir);
     let start = std::time::Instant::now();
-    let progress = |done, total| {
+    let progress = |done, total, _: Option<&str>| {
         print_event(Event::Compiled { done, total });
         true
     };

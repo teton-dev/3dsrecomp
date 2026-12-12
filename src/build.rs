@@ -155,7 +155,7 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
     let program_id = generated.title.program_id();
     let library = generated.dir.join(abi::library_name(program_id));
     let start = Instant::now();
-    let progress = |done, total| {
+    let progress = |done, total, _: Option<&str>| {
         events(Event::Compiled { done, total });
         !stopped()
     };
