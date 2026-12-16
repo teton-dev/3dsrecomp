@@ -92,9 +92,8 @@ fn call(out: &mut String, scope: &Scope, link: u32, target: u32, thumb: bool) ->
 }
 
 /// the words a load or store multiple moves, from p up, a destination for
-/// each when loading and a value for each when storing, both as C. they
-/// nearly always lie on one page the code reaches directly, which one
-/// check covers, and otherwise go through the usual path one at a time.
+/// each when loading and a value for each when storing, both as C, through
+/// one pointer into a view for all of them.
 fn words(out: &mut String, load: bool, words: &[String]) {
     let bytes = words.len() * 4;
     if let [word] = words {
@@ -108,26 +107,16 @@ fn words(out: &mut String, load: bool, words: &[String]) {
     }
     if load {
         emit!(out, "    {{ const uint8_t *span = mem_read_span(ctx, p, {bytes}u);");
-        emit!(out, "    if (LIKELY(span)) {{");
         for (i, destination) in words.iter().enumerate() {
             emit!(out, "    {destination} = load32(span + {});", i * 4);
         }
-        emit!(out, "    }} else {{");
-        for (i, destination) in words.iter().enumerate() {
-            emit!(out, "    {destination} = mem_read32(ctx, p + {}u);", i * 4);
-        }
     } else {
         emit!(out, "    {{ uint8_t *span = mem_write_span(ctx, p, {bytes}u);");
-        emit!(out, "    if (LIKELY(span)) {{");
         for (i, value) in words.iter().enumerate() {
             emit!(out, "    store32(span + {}, {value});", i * 4);
         }
-        emit!(out, "    }} else {{");
-        for (i, value) in words.iter().enumerate() {
-            emit!(out, "    mem_write32(ctx, p + {}u, {value});", i * 4);
-        }
     }
-    emit!(out, "    }} }}");
+    emit!(out, "    }}");
 }
 
 /// a branch without link, to a label of this function if it is one.
@@ -630,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn multiple_transfers_check_one_page_for_all_their_words() {
+    fn multiple_transfers_share_one_pointer_for_all_their_words() {
         // push {r4, r5, lr}, vpush {d8}, vpop {d8}, pop {r4, r5, pc}
         let files = files(&[0xE92D_4030, 0xED2D_8B02, 0xECBD_8B02, 0xE8BD_8030], &[]);
         let code = &files["code000.c"];
@@ -753,27 +742,6 @@ mod tests {
         fn wrong() {
             WRONG.store(true, Ordering::Relaxed);
         }
-        unsafe extern "C" fn read8(_: *mut Context, _: u32) -> u8 {
-            wrong();
-            0
-        }
-        unsafe extern "C" fn read16(_: *mut Context, _: u32) -> u16 {
-            wrong();
-            0
-        }
-        unsafe extern "C" fn read32(_: *mut Context, _: u32) -> u32 {
-            wrong();
-            0
-        }
-        unsafe extern "C" fn write8(_: *mut Context, _: u32, _: u8) {
-            wrong();
-        }
-        unsafe extern "C" fn write16(_: *mut Context, _: u32, _: u16) {
-            wrong();
-        }
-        unsafe extern "C" fn write32(_: *mut Context, _: u32, _: u32) {
-            wrong();
-        }
         unsafe extern "C" fn interpret(ctx: *mut Context, _: u32, _: u32) {
             wrong();
             (*ctx).exit = EXIT_UNWIND;
@@ -785,7 +753,7 @@ mod tests {
         unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
             (*((*ctx).user as *const Library)).lookup(address)
         }
-        static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
+        static HOST: Host = Host { interpret, lookup, svc };
 
         let words: [u32; 18] = [
             // f: push {lr}, mov r0, #0, bl g, add r0, r0, #1, bl h,
@@ -808,12 +776,7 @@ mod tests {
 
         // the guest stack, which the code reaches directly
         const STACK_TOP: u32 = 0x0810_0000;
-        let mut stack = vec![0u8; 0x8_0000];
-        let mut read_pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
-        for (i, page) in stack.chunks_mut(0x1000).enumerate() {
-            read_pages[(STACK_TOP as usize - 0x8_0000) / 0x1000 + i] = page.as_mut_ptr();
-        }
-        let write_pages = read_pages.clone();
+        let (_stack, view) = memory_at(STACK_TOP - 0x8_0000, 0x8_0000);
         let (mut vfp, mut fpscr) = ([0u32; 32], 0u32);
         let mut ctx = Context {
             r: [0; 16],
@@ -831,8 +794,8 @@ mod tests {
             depth: 0,
             exclusive_address: 0,
             tls: 0,
-            read_pages: read_pages.as_ptr(),
-            write_pages: write_pages.as_ptr(),
+            read_view: view.base(),
+            write_view: view.base(),
             vfp: vfp.as_mut_ptr(),
             fpscr: &mut fpscr,
             host: &HOST,
@@ -899,6 +862,110 @@ mod tests {
         assert!(!WRONG.load(Ordering::Relaxed), "the code asked the host for more than lookups");
     }
 
+    /// a loop that reads what its last turn wrote, run through a view for
+    /// reads and another for writes of the same memory, as the host gives
+    /// them: the compiler, seeing two addresses, must not take the reads for
+    /// other bytes than the writes, vectorizing the loop to read ahead of
+    /// them. this is how Mersenne Twister seeds its state.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_read_sees_the_write_before_it_through_the_other_view() {
+        use recomp_abi::view::{Access, Shared, View};
+        use recomp_abi::{Code, Context, Host, Library, EXIT_NONE};
+
+        unsafe extern "C" fn interpret(_: *mut Context, _: u32, _: u32) {
+            panic!("nothing to interpret");
+        }
+        unsafe extern "C" fn svc(_: *mut Context, _: u32) {
+            panic!("no svcs");
+        }
+        unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
+            (*((*ctx).user as *const Library)).lookup(address)
+        }
+        static HOST: Host = Host { interpret, lookup, svc };
+
+        // r0 the state, r1 the words after the first, r5 the multiplier:
+        // mov r2, #1
+        // turn: add r3, r0, r2, lsl #2, ldr r12, [r3, #-4],
+        // eor r12, r12, r12, lsr #30, mla r12, r12, r5, r2, str r12, [r3],
+        // add r2, r2, #1, subs r1, r1, #1, bne turn, bx lr
+        // counting down, so the compiler knows how many turns there are
+        let words: [u32; 10] =
+            [0xE3A0_2001, 0xE080_3102, 0xE513_C004, 0xE02C_CF2C, 0xE02C_259C, 0xE583_C000, 0xE282_2001, 0xE251_1001, 0x1AFF_FFF7, 0xE12F_FF1E];
+        let program = Program {
+            text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
+            seeds: vec![(BASE, Source::Entry)],
+            slots: None,
+        };
+        let library = library("views", &program);
+
+        const STATE: u32 = 0x0810_0000;
+        const LENGTH: usize = 624;
+        const MULTIPLIER: u32 = 0x6C07_8965;
+        let shared = Shared::new(0x1000).expect("memory for the guest");
+        let (mut reads, mut writes) = (View::new().expect("a view"), View::new().expect("a view"));
+        reads.map(STATE as usize, &shared, 0, 0x1000, Access::Read).expect("the state to read");
+        writes.map(STATE as usize, &shared, 0, 0x1000, Access::ReadWrite).expect("the state to write");
+        let seed = 0x208A_ED6Au32;
+        // SAFETY: the start of the memory just made
+        unsafe { shared.as_ptr().cast::<u32>().write_unaligned(seed) };
+
+        let (mut vfp, mut fpscr) = ([0u32; 32], 0u32);
+        let mut ctx = Context {
+            r: [0; 16],
+            n: 0,
+            z: 0,
+            c: 0,
+            v: 0,
+            q: 0,
+            thumb: 0,
+            ge: 0,
+            exclusive: 0,
+            budget: i32::MAX,
+            exit: EXIT_NONE,
+            svc: 0,
+            depth: 0,
+            exclusive_address: 0,
+            tls: 0,
+            read_view: reads.base(),
+            write_view: writes.base(),
+            vfp: vfp.as_mut_ptr(),
+            fpscr: &mut fpscr,
+            host: &HOST,
+            user: &library as *const Library as *mut std::ffi::c_void,
+            stack_limit: recomp_abi::stack_limit(),
+            tick_end: 0,
+            tick_last: 0,
+            tick_floor: i32::MAX,
+            tick_cost: 0,
+            tick_at: recomp_abi::NO_TICKS,
+            ticks: 0,
+            wait_at: recomp_abi::NO_TICKS,
+            release_at: recomp_abi::NO_TICKS,
+            held: 0,
+            holding: 0,
+            held_floor: recomp_abi::NOTHING_HELD,
+            done: 0,
+            trail: [0; recomp_abi::TRAIL],
+        };
+        const DONE: u32 = 0x0020_0000;
+        (ctx.r[0], ctx.r[1], ctx.r[5], ctx.r[14], ctx.r[15]) = (STATE, LENGTH as u32 - 1, MULTIPLIER, DONE, BASE);
+        let code = library.lookup(BASE).expect("code for the loop");
+        // SAFETY: the code came from the library, and the context has what
+        // it needs
+        let back = unsafe { code(&mut ctx) };
+        assert_eq!((ctx.exit, back), (EXIT_NONE, DONE));
+
+        let mut want = vec![seed];
+        for i in 1..LENGTH as u32 {
+            let last = want[want.len() - 1];
+            want.push(MULTIPLIER.wrapping_mul(last ^ (last >> 30)).wrapping_add(i));
+        }
+        // SAFETY: the memory the code wrote, LENGTH words of it
+        let got: Vec<u32> = (0..LENGTH).map(|i| unsafe { shared.as_ptr().cast::<u32>().add(i).read_unaligned() }).collect();
+        assert_eq!(got, want);
+    }
+
     /// the code for program, built and loaded, in a folder named after test
     /// while it builds.
     #[cfg(feature = "host")]
@@ -930,18 +997,6 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering};
 
         static ASKED: AtomicU32 = AtomicU32::new(0);
-        unsafe extern "C" fn read8(_: *mut Context, _: u32) -> u8 {
-            0
-        }
-        unsafe extern "C" fn read16(_: *mut Context, _: u32) -> u16 {
-            0
-        }
-        unsafe extern "C" fn read32(_: *mut Context, _: u32) -> u32 {
-            0
-        }
-        unsafe extern "C" fn write8(_: *mut Context, _: u32, _: u8) {}
-        unsafe extern "C" fn write16(_: *mut Context, _: u32, _: u16) {}
-        unsafe extern "C" fn write32(_: *mut Context, _: u32, _: u32) {}
         unsafe extern "C" fn interpret(_: *mut Context, _: u32, _: u32) {}
         // the host's tick, which the code's never is
         unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
@@ -953,7 +1008,7 @@ mod tests {
         unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
             (*((*ctx).user as *const Library)).lookup(address)
         }
-        static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
+        static HOST: Host = Host { interpret, lookup, svc };
 
         // svc 0x28, mov r2, r0, svc 0x28, bx lr
         let words = [0xEF00_0028u32, 0xE1A0_2000, 0xEF00_0028, 0xE12F_FF1E];
@@ -964,7 +1019,6 @@ mod tests {
         };
         let library = library("ticks", &program);
         let (mut vfp, mut fpscr) = ([0u32; 32], 0u32);
-        let pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
         let mut ctx = Context {
             r: [0; 16],
             n: 0,
@@ -981,8 +1035,9 @@ mod tests {
             depth: 0,
             exclusive_address: 0,
             tls: 0,
-            read_pages: pages.as_ptr(),
-            write_pages: pages.as_ptr(),
+            // the code reaches no memory
+            read_view: std::ptr::null_mut(),
+            write_view: std::ptr::null_mut(),
             vfp: vfp.as_mut_ptr(),
             fpscr: &mut fpscr,
             host: &HOST,
@@ -1039,18 +1094,6 @@ mod tests {
         use std::sync::Mutex;
 
         static ASKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-        unsafe extern "C" fn read8(_: *mut Context, _: u32) -> u8 {
-            0
-        }
-        unsafe extern "C" fn read16(_: *mut Context, _: u32) -> u16 {
-            0
-        }
-        unsafe extern "C" fn read32(_: *mut Context, _: u32) -> u32 {
-            0
-        }
-        unsafe extern "C" fn write8(_: *mut Context, _: u32, _: u8) {}
-        unsafe extern "C" fn write16(_: *mut Context, _: u32, _: u16) {}
-        unsafe extern "C" fn write32(_: *mut Context, _: u32, _: u32) {}
         unsafe extern "C" fn interpret(_: *mut Context, _: u32, _: u32) {}
         unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             ASKED.lock().unwrap().push(number);
@@ -1064,7 +1107,7 @@ mod tests {
         unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
             (*((*ctx).user as *const Library)).lookup(address)
         }
-        static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
+        static HOST: Host = Host { interpret, lookup, svc };
 
         // svc 0x25, mov r0, r5, svc 0x14, svc 0x28, bx lr
         let words = [0xEF00_0025u32, 0xE1A0_0005, 0xEF00_0014, 0xEF00_0028, 0xE12F_FF1E];
@@ -1074,15 +1117,16 @@ mod tests {
             slots: None,
         };
         let library = library("mutex", &program);
-        // where the handles are, a page the code reaches, and its last word
+        // where the handles are, a page the code reaches, its last word,
+        // and a page of zeros after it
         const HANDLES: u32 = 0x0810_0000;
         const HELD: u32 = 0x0001_0012;
-        let mut page = vec![0u8; 0x1000];
+        let (shared, view) = memory_at(HANDLES, 0x2000);
+        // SAFETY: the first page of the memory just made
+        let page = unsafe { std::slice::from_raw_parts_mut(shared.as_ptr(), 0x1000) };
         page[..4].copy_from_slice(&HELD.to_le_bytes());
         page[0xFFC..].copy_from_slice(&HELD.to_le_bytes());
         page[8..12].copy_from_slice(&0x0001_0013u32.to_le_bytes());
-        let mut pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
-        pages[HANDLES as usize >> 12] = page.as_mut_ptr();
         let (mut vfp, mut fpscr) = ([0u32; 32], 0u32);
         let mut ctx = Context {
             r: [0; 16],
@@ -1100,8 +1144,8 @@ mod tests {
             depth: 0,
             exclusive_address: 0,
             tls: 0,
-            read_pages: pages.as_ptr(),
-            write_pages: pages.as_ptr(),
+            read_view: view.base(),
+            write_view: view.base(),
             vfp: vfp.as_mut_ptr(),
             fpscr: &mut fpscr,
             host: &HOST,
@@ -1154,8 +1198,9 @@ mod tests {
         assert_eq!((ctx.done, ctx.trail[TRAIL - 1], ctx.trail[0], ctx.trail[1]), (TRAIL as u32 + 2, BASE + 4, BASE + 0xC, BASE + 0x10));
         ctx.done = 0;
 
-        // the host answers another handle, two of them, one past the page or
-        // on none, and a release of a mutex the thread does not hold
+        // the host answers another handle, two of them, one half on the
+        // next page or one on it, and a release of a mutex the thread does
+        // not hold
         assert_eq!(run(&mut ctx, HANDLES + 8, 1, 10), [0x25, 0x14]);
         assert_eq!(run(&mut ctx, HANDLES, 2, 10), [0x25, 0x14]);
         assert_eq!(run(&mut ctx, HANDLES + 0xFFE, 1, 10), [0x25, 0x14]);
@@ -1167,6 +1212,17 @@ mod tests {
         ctx.done = 0;
         assert_eq!(run(&mut ctx, HANDLES, 1, 500), [0x25, 0x14]);
         assert_eq!((ctx.holding, ctx.done, ctx.ticks), (0, 1, 1));
+    }
+
+    /// size bytes of zeros, readable and writable at address in a view, for
+    /// code run in a test.
+    #[cfg(feature = "host")]
+    fn memory_at(address: u32, size: usize) -> (recomp_abi::view::Shared, recomp_abi::view::View) {
+        use recomp_abi::view::{Access, Shared, View};
+        let shared = Shared::new(size).expect("memory for the guest");
+        let mut view = View::new().expect("a view");
+        view.map(address as usize, &shared, 0, size, Access::ReadWrite).expect("the guest's memory in the view");
+        (shared, view)
     }
 
     /// compiles sources among files, in a folder of their own named after

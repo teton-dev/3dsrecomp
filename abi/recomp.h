@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define RECOMP_ABI 8
+#define RECOMP_ABI 9
 
 typedef struct Context Context;
 /* runs the guest from r15 and gives back where it went when it returned,
@@ -24,12 +24,6 @@ typedef uint32_t (*Code)(Context *);
 #define RECOMP_STOPPED 0xFFFFFFFFu
 
 typedef struct Host {
-    uint8_t (*read8)(Context *, uint32_t);
-    uint16_t (*read16)(Context *, uint32_t);
-    uint32_t (*read32)(Context *, uint32_t);
-    void (*write8)(Context *, uint32_t, uint8_t);
-    void (*write16)(Context *, uint32_t, uint16_t);
-    void (*write32)(Context *, uint32_t, uint32_t);
     /* runs one instruction the recompiler left to the interpreter. when it
        branches or fails the host sets exit and r15. */
     void (*interpret)(Context *, uint32_t address, uint32_t opcode);
@@ -69,10 +63,14 @@ struct Context {
     /* the read-only thread id register, which holds the thread's TLS
        address. */
     uint32_t tls;
-    /* a host pointer for each 4 KiB page, or null when the host has to
-       handle the access. */
-    uint8_t *const *read_pages;
-    uint8_t *const *write_pages;
+    /* from version 9, the guest's whole address space as two stretches of
+       the host's, each guest address at its own offset from their start,
+       one for reads and one for writes, so a load or store is one access.
+       a page the code may not read or write there faults, and the host
+       handles the access and has the code try it again, see
+       docs/interface.md. */
+    uint8_t *read_view;
+    uint8_t *write_view;
     /* the VFP registers, s0 to s31 with dN in s2N and s2N+1, and fpscr,
        which the interpreter works on too. */
     uint32_t *vfp;
@@ -193,115 +191,95 @@ typedef struct Origins {
    inlining, a call per access costs as much as the access itself */
 #define ALWAYS_INLINE inline __attribute__((always_inline))
 
-/* the page tables loads and stores go through. a generated function keeps
+/* the views loads and stores go through. a generated function keeps
    them in locals, which a store to guest memory, through a byte pointer
    that could point anywhere, does not make the compiler read again. */
-#define READ_PAGES(c) ((c)->read_pages)
-#define WRITE_PAGES(c) ((c)->write_pages)
+#define READ_VIEW(c) ((c)->read_view)
+#define WRITE_VIEW(c) ((c)->write_view)
 
-static ALWAYS_INLINE uint8_t mem_read8_in(Context *ctx, uint8_t *const *pages, uint32_t address) {
-    uint8_t *page = pages[address >> 12];
-    if (LIKELY(page)) return page[address & 0xFFF];
-    return ctx->host->read8(ctx, address);
-}
+/* an access is one load or store at the address's offset in a view, the
+   address taken as 32 bits so the offset stays inside it. one that runs
+   onto the next page is still one access, both pages being where they are
+   in the guest.
 
-static ALWAYS_INLINE uint16_t mem_read16_in(Context *ctx, uint8_t *const *pages, uint32_t address) {
-    uint8_t *page = pages[address >> 12];
-    uint32_t offset = address & 0xFFF;
-    if (LIKELY(page && offset <= 0xFFE)) {
-        uint16_t value;
-        memcpy(&value, page + offset, 2);
-        return value;
-    }
-    return ctx->host->read16(ctx, address);
-}
+   each is volatile, made once and in the guest's order. reads and writes
+   go through two views, at two host addresses for the same guest byte, so
+   the compiler can't see that a read is of what a write just wrote: a
+   loop it checks for overlap at run time, to vectorize it, would read
+   ahead of its own writes. */
+typedef uint16_t __attribute__((aligned(1), may_alias)) guest16;
+typedef uint32_t __attribute__((aligned(1), may_alias)) guest32;
 
-static ALWAYS_INLINE uint32_t mem_read32_in(Context *ctx, uint8_t *const *pages, uint32_t address) {
-    uint8_t *page = pages[address >> 12];
-    uint32_t offset = address & 0xFFF;
-    if (LIKELY(page && offset <= 0xFFC)) {
-        uint32_t value;
-        memcpy(&value, page + offset, 4);
-        return value;
-    }
-    return ctx->host->read32(ctx, address);
-}
-
-static ALWAYS_INLINE void mem_write8_in(Context *ctx, uint8_t *const *pages, uint32_t address, uint8_t value) {
-    uint8_t *page = pages[address >> 12];
-    if (LIKELY(page)) page[address & 0xFFF] = value;
-    else ctx->host->write8(ctx, address, value);
-}
-
-static ALWAYS_INLINE void mem_write16_in(Context *ctx, uint8_t *const *pages, uint32_t address, uint16_t value) {
-    uint8_t *page = pages[address >> 12];
-    uint32_t offset = address & 0xFFF;
-    if (LIKELY(page && offset <= 0xFFE)) memcpy(page + offset, &value, 2);
-    else ctx->host->write16(ctx, address, value);
-}
-
-static ALWAYS_INLINE void mem_write32_in(Context *ctx, uint8_t *const *pages, uint32_t address, uint32_t value) {
-    uint8_t *page = pages[address >> 12];
-    uint32_t offset = address & 0xFFF;
-    if (LIKELY(page && offset <= 0xFFC)) memcpy(page + offset, &value, 4);
-    else ctx->host->write32(ctx, address, value);
-}
-
-/* where the bytes from address are, when they all lie on one page the code
-   reaches directly, or null, for loads and stores of several words. */
-static ALWAYS_INLINE uint8_t *mem_span_in(uint8_t *const *pages, uint32_t address, uint32_t bytes) {
-    uint8_t *page = pages[address >> 12];
-    uint32_t offset = address & 0xFFF;
-    /* two tests rather than one with &&, which gcc and clang turn into a
-       setcc and a test in big functions */
-    if (UNLIKELY(offset > 0x1000 - bytes)) return 0;
-    if (UNLIKELY(!page)) return 0;
-    return page + offset;
-}
-
-#define mem_read8(c, address) mem_read8_in((c), READ_PAGES(c), (address))
-#define mem_read16(c, address) mem_read16_in((c), READ_PAGES(c), (address))
-#define mem_read32(c, address) mem_read32_in((c), READ_PAGES(c), (address))
-#define mem_write8(c, address, value) mem_write8_in((c), WRITE_PAGES(c), (address), (value))
-#define mem_write16(c, address, value) mem_write16_in((c), WRITE_PAGES(c), (address), (value))
-#define mem_write32(c, address, value) mem_write32_in((c), WRITE_PAGES(c), (address), (value))
-#define mem_read_span(c, address, bytes) ((const uint8_t *)mem_span_in(READ_PAGES(c), (address), (bytes)))
-#define mem_write_span(c, address, bytes) mem_span_in(WRITE_PAGES(c), (address), (bytes))
-
-static ALWAYS_INLINE uint32_t load32(const uint8_t *at) {
-    uint32_t value;
-    memcpy(&value, at, 4);
-    return value;
-}
-
-static ALWAYS_INLINE void store32(uint8_t *at, uint32_t value) {
-    memcpy(at, &value, 4);
+static ALWAYS_INLINE uint8_t load8(const uint8_t *at) {
+    return *(const volatile uint8_t *)at;
 }
 
 static ALWAYS_INLINE uint16_t load16(const uint8_t *at) {
-    uint16_t value;
-    memcpy(&value, at, 2);
-    return value;
+    return *(const volatile guest16 *)at;
+}
+
+static ALWAYS_INLINE uint32_t load32(const uint8_t *at) {
+    return *(const volatile guest32 *)at;
+}
+
+static ALWAYS_INLINE void store8(uint8_t *at, uint8_t value) {
+    *(volatile uint8_t *)at = value;
 }
 
 static ALWAYS_INLINE void store16(uint8_t *at, uint16_t value) {
-    memcpy(at, &value, 2);
+    *(volatile guest16 *)at = value;
 }
 
-/* a load or store at a register plus a constant, through a span one look
-   at the page tables gave for it and others off the same register, delta
-   bytes in, or the usual way where the look found no page the code reaches.
-   the code takes the look where the register has the value they share, in
-   a stretch the host takes no pages from, see docs/interface.md */
-#define SPAN_READ8(span, delta, address) (LIKELY(span) ? (span)[delta] : mem_read8(ctx, (address)))
-#define SPAN_READ16(span, delta, address) (LIKELY(span) ? load16((span) + (delta)) : mem_read16(ctx, (address)))
-#define SPAN_READ32(span, delta, address) (LIKELY(span) ? load32((span) + (delta)) : mem_read32(ctx, (address)))
-#define SPAN_WRITE8(span, delta, address, value) do { \
-    if (LIKELY(span)) (span)[delta] = (value); else mem_write8(ctx, (address), (value)); } while (0)
-#define SPAN_WRITE16(span, delta, address, value) do { \
-    if (LIKELY(span)) store16((span) + (delta), (value)); else mem_write16(ctx, (address), (value)); } while (0)
-#define SPAN_WRITE32(span, delta, address, value) do { \
-    if (LIKELY(span)) store32((span) + (delta), (value)); else mem_write32(ctx, (address), (value)); } while (0)
+static ALWAYS_INLINE void store32(uint8_t *at, uint32_t value) {
+    *(volatile guest32 *)at = value;
+}
+
+static ALWAYS_INLINE uint8_t mem_read8_in(const uint8_t *view, uint32_t address) {
+    return load8(view + address);
+}
+
+static ALWAYS_INLINE uint16_t mem_read16_in(const uint8_t *view, uint32_t address) {
+    return load16(view + address);
+}
+
+static ALWAYS_INLINE uint32_t mem_read32_in(const uint8_t *view, uint32_t address) {
+    return load32(view + address);
+}
+
+static ALWAYS_INLINE void mem_write8_in(uint8_t *view, uint32_t address, uint8_t value) {
+    store8(view + address, value);
+}
+
+static ALWAYS_INLINE void mem_write16_in(uint8_t *view, uint32_t address, uint16_t value) {
+    store16(view + address, value);
+}
+
+static ALWAYS_INLINE void mem_write32_in(uint8_t *view, uint32_t address, uint32_t value) {
+    store32(view + address, value);
+}
+
+#define mem_read8(c, address) mem_read8_in(READ_VIEW(c), (address))
+#define mem_read16(c, address) mem_read16_in(READ_VIEW(c), (address))
+#define mem_read32(c, address) mem_read32_in(READ_VIEW(c), (address))
+#define mem_write8(c, address, value) mem_write8_in(WRITE_VIEW(c), (address), (value))
+#define mem_write16(c, address, value) mem_write16_in(WRITE_VIEW(c), (address), (value))
+#define mem_write32(c, address, value) mem_write32_in(WRITE_VIEW(c), (address), (value))
+/* where the bytes from address are, for loads and stores of several words
+   off one register. */
+#define mem_read_span(c, address, bytes) ((const uint8_t *)READ_VIEW(c) + (uint32_t)(address))
+#define mem_write_span(c, address, bytes) (WRITE_VIEW(c) + (uint32_t)(address))
+
+/* a load or store at a register plus a constant, through a span taken for
+   it and others off the same register, delta bytes in. the address is
+   what it would be without the span, which an access through a view
+   doesn't need. the code takes the span where the register has the value
+   they share, see docs/interface.md */
+#define SPAN_READ8(span, delta, address) load8((span) + (delta))
+#define SPAN_READ16(span, delta, address) load16((span) + (delta))
+#define SPAN_READ32(span, delta, address) load32((span) + (delta))
+#define SPAN_WRITE8(span, delta, address, value) store8((span) + (delta), (value))
+#define SPAN_WRITE16(span, delta, address, value) store16((span) + (delta), (value))
+#define SPAN_WRITE32(span, delta, address, value) store32((span) + (delta), (value))
 
 #define C_EQ (ctx->z)
 #define C_NE (!ctx->z)
@@ -865,11 +843,10 @@ static inline uint32_t recomp_call(Context *ctx) {
     SYNC_IN(); \
 } while (0)
 
-/* whether the word at address, on a page the code reaches directly, is the
-   handle of the mutex the host lent the code. */
+/* whether the word at address is the handle of the mutex the host lent
+   the code. */
 static ALWAYS_INLINE int recomp_held_at(Context *ctx, uint32_t address) {
-    const uint8_t *at = mem_read_span(ctx, address, 4);
-    return at && load32(at) == ctx->held;
+    return mem_read32(ctx, address) == ctx->held;
 }
 
 /* svc 0x25, WaitSynchronizationN, which the code answers itself where the

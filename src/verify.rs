@@ -2,11 +2,14 @@
 //! from the same made up state over their own copy of the title's memory,
 //! and anything that differs afterwards is a bug in one of them.
 
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
 use zakuro_cpu::{Bus, Cpu, Exit};
 
+use crate::abi::view::{self, Access, Shared, View};
 use crate::abi::{self, Code, Context, Host, Library};
 
 const PAGE_SIZE: usize = 0x1000;
@@ -32,46 +35,116 @@ pub struct Region {
     pub writable: bool,
 }
 
+/// a copy of the title's memory, which the interpreter reaches through page
+/// tables and the recompiled code through views of the same bytes.
 pub struct Memory {
-    regions: Vec<Region>,
+    regions: Vec<Mapped>,
     read_pages: Vec<*mut u8>,
     write_pages: Vec<*mut u8>,
-    faults: u64,
+    read_view: View,
+    write_view: View,
+    /// what a page no region has reads as, and where writes to it go.
+    zeros: Shared,
+    sink: Shared,
+    /// the pages an access found nothing at, and whether it was a write.
+    /// the interpreter notes each, the code its first, which is where the
+    /// fault handler maps zeros or the sink for the rest.
+    faults: BTreeSet<(u32, bool)>,
+}
+
+/// a region, its bytes where both sides reach them.
+struct Mapped {
+    base: u32,
+    bytes: Shared,
+    writable: bool,
+}
+
+impl Mapped {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the whole of the shared memory, which lives as long
+        unsafe { std::slice::from_raw_parts(self.bytes.as_ptr(), self.bytes.len()) }
+    }
 }
 
 impl Memory {
-    pub fn new(mut regions: Vec<Region>) -> Memory {
-        let mut read_pages = vec![null_mut(); 1 << 20];
-        let mut write_pages = vec![null_mut(); 1 << 20];
-        for region in &mut regions {
-            region.bytes.resize(region.bytes.len().next_multiple_of(PAGE_SIZE), 0);
-            for (i, page) in region.bytes.chunks_mut(PAGE_SIZE).enumerate() {
-                let index = (region.base as usize >> 12) + i;
-                read_pages[index] = page.as_mut_ptr();
+    pub fn new(regions: Vec<Region>) -> Memory {
+        let shared = || Shared::new(PAGE_SIZE).expect("a page of memory for the checks");
+        let mut memory = Memory {
+            regions: Vec::new(),
+            read_pages: vec![null_mut(); 1 << 20],
+            write_pages: vec![null_mut(); 1 << 20],
+            read_view: View::new().expect("a view for the code's reads"),
+            write_view: View::new().expect("a view for the code's writes"),
+            zeros: shared(),
+            sink: shared(),
+            faults: BTreeSet::new(),
+        };
+        for region in regions {
+            let size = region.bytes.len().next_multiple_of(PAGE_SIZE);
+            let bytes = Shared::new(size).expect("memory for a region");
+            // SAFETY: as much as the shared memory just made holds
+            unsafe { std::ptr::copy_nonoverlapping(region.bytes.as_ptr(), bytes.as_ptr(), region.bytes.len()) };
+            let at = region.base as usize;
+            memory.read_view.map(at, &bytes, 0, size, Access::Read).expect("a region in the read view");
+            if region.writable {
+                memory.write_view.map(at, &bytes, 0, size, Access::ReadWrite).expect("a region in the write view");
+            }
+            for i in 0..size / PAGE_SIZE {
+                // SAFETY: a page of the shared memory
+                let page = unsafe { bytes.as_ptr().add(i * PAGE_SIZE) };
+                memory.read_pages[at / PAGE_SIZE + i] = page;
                 if region.writable {
-                    write_pages[index] = page.as_mut_ptr();
+                    memory.write_pages[at / PAGE_SIZE + i] = page;
                 }
             }
+            memory.regions.push(Mapped { base: region.base, bytes, writable: region.writable });
         }
-        Memory { regions, read_pages, write_pages, faults: 0 }
+        memory
     }
 
     fn duplicate(&self) -> Memory {
-        let regions = self
-            .regions
-            .iter()
-            .map(|r| Region { base: r.base, bytes: r.bytes.clone(), writable: r.writable })
-            .collect();
+        let regions =
+            self.regions.iter().map(|r| Region { base: r.base, bytes: r.bytes().to_vec(), writable: r.writable }).collect();
         Memory::new(regions)
     }
 
     fn copy_from(&mut self, other: &Memory) {
-        for (region, source) in self.regions.iter_mut().zip(&other.regions) {
+        for (region, source) in self.regions.iter().zip(&other.regions) {
             if region.writable {
-                region.bytes.copy_from_slice(&source.bytes);
+                // SAFETY: two regions of the same size, in memory of their own
+                unsafe { std::ptr::copy_nonoverlapping(source.bytes.as_ptr(), region.bytes.as_ptr(), region.bytes.len()) };
             }
         }
-        self.faults = 0;
+        self.unfault();
+    }
+
+    /// takes back what the fault handler mapped, so the next run's code
+    /// faults where it did.
+    fn unfault(&mut self) {
+        for (page, write) in std::mem::take(&mut self.faults) {
+            let view = if write { &mut self.write_view } else { &mut self.read_view };
+            view.unmap(page as usize * PAGE_SIZE, PAGE_SIZE).expect("a page the fault handler mapped");
+            // the page past the top of a view is page 0's
+            if page == 0 {
+                view.unmap(1 << 32, PAGE_SIZE).expect("the page past the top");
+            }
+        }
+    }
+
+    /// a fault the code made at a host address, in one of this memory's
+    /// views or not: notes the page and maps zeros there, or the sink, for
+    /// the access to go again.
+    fn fault(&mut self, address: usize) -> bool {
+        let (view, write, page) = if let Some(at) = self.read_view.offset(address) {
+            (&mut self.read_view, false, at / PAGE_SIZE)
+        } else if let Some(at) = self.write_view.offset(address) {
+            (&mut self.write_view, true, at / PAGE_SIZE)
+        } else {
+            return false;
+        };
+        let (backing, access) = if write { (&self.sink, Access::ReadWrite) } else { (&self.zeros, Access::Read) };
+        self.faults.insert(((page % (1 << 20)) as u32, write));
+        view.map(page * PAGE_SIZE, backing, 0, PAGE_SIZE, access).is_ok()
     }
 
     /// the first address whose byte differs between two copies.
@@ -79,20 +152,21 @@ impl Memory {
     /// NaNs count as the same whatever their bits.
     fn first_difference(&self, other: &Memory) -> Option<u32> {
         self.regions.iter().zip(&other.regions).filter(|(region, _)| region.writable).find_map(|(a, b)| {
+            let (base, a, b) = (a.base, a.bytes(), b.bytes());
             let mut i = 0;
-            while i < a.bytes.len() {
-                if a.bytes[i] == b.bytes[i] {
+            while i < a.len() {
+                if a[i] == b[i] {
                     i += 1;
                     continue;
                 }
                 let word = i & !3;
                 let double = i & !7;
-                if nans(&a.bytes, &b.bytes, double, 8) {
+                if nans(a, b, double, 8) {
                     i = double + 8;
-                } else if nans(&a.bytes, &b.bytes, word, 4) {
+                } else if nans(a, b, word, 4) {
                     i = word + 4;
                 } else {
-                    return Some(a.base + i as u32);
+                    return Some(base + i as u32);
                 }
             }
             None
@@ -125,7 +199,7 @@ impl Bus for Memory {
     fn read8(&mut self, address: u32) -> u8 {
         let page = self.read_pages[(address >> 12) as usize];
         if page.is_null() {
-            self.faults += 1;
+            self.faults.insert((address >> 12, false));
             return 0;
         }
         // SAFETY: a mapped page is PAGE_SIZE bytes of a region's buffer
@@ -143,7 +217,7 @@ impl Bus for Memory {
     fn write8(&mut self, address: u32, value: u8) {
         let page = self.write_pages[(address >> 12) as usize];
         if page.is_null() {
-            self.faults += 1;
+            self.faults.insert((address >> 12, true));
             return;
         }
         // SAFETY: as in read8
@@ -214,30 +288,6 @@ unsafe fn run_of<'a>(ctx: *mut Context) -> &'a mut Run {
     unsafe { &mut *((*ctx).user as *mut Run) }
 }
 
-unsafe extern "C" fn read8(ctx: *mut Context, address: u32) -> u8 {
-    unsafe { run_of(ctx).memory.read8(address) }
-}
-
-unsafe extern "C" fn read16(ctx: *mut Context, address: u32) -> u16 {
-    unsafe { run_of(ctx).memory.read16(address) }
-}
-
-unsafe extern "C" fn read32(ctx: *mut Context, address: u32) -> u32 {
-    unsafe { run_of(ctx).memory.read32(address) }
-}
-
-unsafe extern "C" fn write8(ctx: *mut Context, address: u32, value: u8) {
-    unsafe { run_of(ctx).memory.write8(address, value) }
-}
-
-unsafe extern "C" fn write16(ctx: *mut Context, address: u32, value: u16) {
-    unsafe { run_of(ctx).memory.write16(address, value) }
-}
-
-unsafe extern "C" fn write32(ctx: *mut Context, address: u32, value: u32) {
-    unsafe { run_of(ctx).memory.write32(address, value) }
-}
-
 unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
     unsafe {
         let run = run_of(ctx);
@@ -273,7 +323,25 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
     }
 }
 
-static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
+static HOST: Host = Host { interpret, lookup, svc };
+
+thread_local! {
+    /// the memory whose views the code running on this thread faults in.
+    static FAULTING: Cell<*mut Memory> = const { Cell::new(null_mut()) };
+}
+
+/// a fault in a view, which the memory the code runs on handles. it keeps
+/// no page closed that it could let an access through once.
+fn on_fault(address: usize, _once: bool) -> view::Fault {
+    let memory = FAULTING.get();
+    // SAFETY: recompiled sets it to a memory that outlives the run, which
+    // nothing else touches while the code runs
+    if !memory.is_null() && unsafe { (*memory).fault(address) } {
+        view::Fault::Again
+    } else {
+        view::Fault::Not
+    }
+}
 
 fn load(ctx: &Context, cpu: &mut Cpu) {
     cpu.regs = ctx.r;
@@ -328,6 +396,8 @@ fn interpreted(run: &mut Run) -> Stop {
 /// callbacks reach run through ctx.
 unsafe fn recompiled(run: *mut Run, ctx: *mut Context, slice: i32) -> Stop {
     unsafe {
+        view::on_fault(on_fault).expect("a handler for faults in the views");
+        FAULTING.set(&raw mut (*run).memory);
         let mut left = LIMIT;
         let stop = loop {
             if (*ctx).r[15] == RETURN && (*ctx).thumb == 0 {
@@ -368,6 +438,7 @@ unsafe fn recompiled(run: *mut Run, ctx: *mut Context, slice: i32) -> Stop {
                 }
             }
         };
+        FAULTING.set(null_mut());
         (*ctx).budget = left;
         stop
     }
@@ -425,7 +496,7 @@ fn differences(a: &Run, b: &Run, ctx: &Context) -> Vec<String> {
         found.push(format!("memory at {address:08X}"));
     }
     if a.memory.faults != b.memory.faults {
-        found.push(format!("{} faults against {}", a.memory.faults, b.memory.faults));
+        found.push(format!("faults on {:X?} against {:X?}", a.memory.faults, b.memory.faults));
     }
     found
 }
@@ -504,8 +575,8 @@ fn context(run: &mut Run) -> Context {
         depth: 0,
         exclusive_address: 0,
         tls: 0,
-        read_pages: run.memory.read_pages.as_ptr(),
-        write_pages: run.memory.write_pages.as_ptr(),
+        read_view: run.memory.read_view.base(),
+        write_view: run.memory.write_view.base(),
         vfp: run.cpu.vfp.regs.as_mut_ptr(),
         fpscr: &mut run.cpu.vfp.fpscr,
         host: &HOST,

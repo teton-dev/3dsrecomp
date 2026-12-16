@@ -7,15 +7,17 @@ use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
 use std::path::PathBuf;
 
+pub mod view;
+
 /// recomp.h, which the generated code includes.
 pub const HEADER: &str = include_str!("../recomp.h");
 
 /// the interface version, which code has to match to be run.
-pub const ABI: u32 = 8;
+pub const ABI: u32 = 9;
 
-/// the oldest version code can be made for and still run: version 4 left
-/// every svc to the host's loop, and never calls Host::svc.
-pub const OLDEST_ABI: u32 = 4;
+/// the oldest version code can be made for and still run: version 9 reaches
+/// memory through views, which code of the versions before can't.
+pub const OLDEST_ABI: u32 = 9;
 
 /// the code generator's version, raised when the code it makes runs much
 /// better or does more than before, which checking itself against memory did
@@ -73,12 +75,6 @@ pub fn installed(program_id: u64) -> Option<PathBuf> {
 
 #[repr(C)]
 pub struct Host {
-    pub read8: unsafe extern "C" fn(*mut Context, u32) -> u8,
-    pub read16: unsafe extern "C" fn(*mut Context, u32) -> u16,
-    pub read32: unsafe extern "C" fn(*mut Context, u32) -> u32,
-    pub write8: unsafe extern "C" fn(*mut Context, u32, u8),
-    pub write16: unsafe extern "C" fn(*mut Context, u32, u16),
-    pub write32: unsafe extern "C" fn(*mut Context, u32, u32),
     pub interpret: unsafe extern "C" fn(*mut Context, u32, u32),
     pub lookup: unsafe extern "C" fn(*mut Context, u32) -> Option<Code>,
     pub svc: unsafe extern "C" fn(*mut Context, u32),
@@ -102,8 +98,10 @@ pub struct Context {
     pub depth: u32,
     pub exclusive_address: u32,
     pub tls: u32,
-    pub read_pages: *const *mut u8,
-    pub write_pages: *const *mut u8,
+    /// from version 9, where guest address 0 is in the views loads and
+    /// stores go through, see view::View.
+    pub read_view: *mut u8,
+    pub write_view: *mut u8,
     pub vfp: *mut u32,
     pub fpscr: *mut u32,
     pub host: *const Host,
@@ -619,15 +617,14 @@ int main(void) {
     AT(Context, r); AT(Context, n); AT(Context, z); AT(Context, c); AT(Context, v);
     AT(Context, q); AT(Context, thumb); AT(Context, ge); AT(Context, exclusive);
     AT(Context, budget); AT(Context, exit); AT(Context, svc); AT(Context, depth);
-    AT(Context, exclusive_address); AT(Context, tls); AT(Context, read_pages);
-    AT(Context, write_pages); AT(Context, vfp); AT(Context, fpscr); AT(Context, host);
+    AT(Context, exclusive_address); AT(Context, tls); AT(Context, read_view);
+    AT(Context, write_view); AT(Context, vfp); AT(Context, fpscr); AT(Context, host);
     AT(Context, user); AT(Context, stack_limit); AT(Context, tick_end); AT(Context, tick_last);
     AT(Context, tick_floor); AT(Context, tick_cost); AT(Context, tick_at); AT(Context, ticks);
     AT(Context, wait_at); AT(Context, release_at); AT(Context, held); AT(Context, holding);
     AT(Context, held_floor); AT(Context, done); AT(Context, trail);
     SIZE(Host);
-    AT(Host, read8); AT(Host, read16); AT(Host, read32); AT(Host, write8);
-    AT(Host, write16); AT(Host, write32); AT(Host, interpret); AT(Host, lookup); AT(Host, svc);
+    AT(Host, interpret); AT(Host, lookup); AT(Host, svc);
     SIZE(Entry);
     AT(Entry, address); AT(Entry, code);
     SIZE(Module);
@@ -845,9 +842,9 @@ int main(void) {
 
         let mut lines = Vec::new();
         at!(lines, Context, r, n, z, c, v, q, thumb, ge, exclusive, budget, exit, svc, depth, exclusive_address, tls,
-            read_pages, write_pages, vfp, fpscr, host, user, stack_limit, tick_end, tick_last, tick_floor, tick_cost, tick_at, ticks,
+            read_view, write_view, vfp, fpscr, host, user, stack_limit, tick_end, tick_last, tick_floor, tick_cost, tick_at, ticks,
             wait_at, release_at, held, holding, held_floor, done, trail);
-        at!(lines, Host, read8, read16, read32, write8, write16, write32, interpret, lookup, svc);
+        at!(lines, Host, interpret, lookup, svc);
         at!(lines, Entry, address, code);
         at!(lines, Module, name, base, size, count, entries);
         at!(lines, Piece, start, end, hash);

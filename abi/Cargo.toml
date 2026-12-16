@@ -13,3 +13,12 @@ load = ["dep:libloading"]
 
 [dependencies]
 libloading = { version = "0.8", optional = true }
+# the views' rare complaints, to wherever the host logs (logcat on Android)
+log = "0.4"
+
+# the views generated code reaches memory through, see src/view.rs
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_Threading"] }

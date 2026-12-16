@@ -5,7 +5,12 @@ depends on a particular emulator. It runs against a small interface, declared
 in [`recomp.h`](../abi/recomp.h). Any program that implements that
 interface can run the code. This document calls that program the host.
 
-This page describes version 8 of the interface. Version 7 had no fields
+This page describes version 9 of the interface. Version 8 reached memory
+through two page tables, `read_pages` and `write_pages`, and sent every
+access they didn't reach to `read8` to `write32` callbacks in `Host`, where
+version 9 code reaches it through two views, see [Memory](#memory), and
+`Host` has no memory callbacks. Code made for 8 or before doesn't run on a
+host written for 9. Version 7 had no fields
 after `ticks`: its code asked the host for every WaitSynchronizationN and
 ReleaseMutex, where version 8 code can take and let go of a mutex the host
 lends it, see [A mutex lent](#a-mutex-lent), and its ticks left no
@@ -16,8 +21,8 @@ how the code makes calls: its functions returned nothing and counted how
 deep they were in `depth`, where version 6 gives back where the guest went
 and checks the C stack against `stack_limit`. Version 4 also had no `svc`
 callback: its code left every `svc` to the host's loop with `EXIT_SVC`. Code
-made for 4, 5, 6 and 7 still runs on a host written for 8, which
-`recomp_abi` accepts, as long as the host also sets `depth` to 0. Code made
+made for 4, 5, 6 and 7 still ran on a host written for 8, which
+`recomp_abi` accepted, as long as the host also sets `depth` to 0. Code made
 before 7 never reads the `tick_` fields, and code made before 8 never reads
 or writes the fields after `ticks`.
 
@@ -222,7 +227,7 @@ context. The context does not need to live between two runs.
 | `svc` | The svc number, when `exit` is `EXIT_SVC`. |
 | `depth` | Where code made before version 6 counted how many guest calls deep the C stack is. A host that runs such code sets it to 0 before each call. |
 | `tls` | The read-only thread ID register, which `mrc p15, 0, rX, c13, c0, 3` reads. On the 3DS it holds the thread's TLS address. |
-| `read_pages`, `write_pages` | The page tables. See [Memory](#memory). |
+| `read_view`, `write_view` | The views. See [Memory](#memory). |
 | `vfp` | 32 words, `s0` to `s31`. `dN` is `s2N` (low word) followed by `s2N+1`. |
 | `fpscr` | A pointer to FPSCR. |
 | `host` | The host's callbacks. |
@@ -241,57 +246,69 @@ budget in locals while it runs, and puts them back in the context wherever
 something else can look at them: when it returns, and before it calls
 `lookup`, `interpret`, `svc` or another function. After `interpret` and `svc`
 it takes them all back, so whatever the host changed there is what the code
-goes on with. Inside the memory callbacks they are not current, only the
-arguments, `host`, `user` and the page tables are. `r[15]` is set when the
+goes on with. While the host handles a fault they are not current, only
+`host`, `user` and the views are. `r[15]` is set when the
 code returns and before it calls `lookup` or `svc`. The `interpret` callback
 receives the address it needs as an argument.
 
 ## Memory
 
-`read_pages` and `write_pages` each hold 2^20 pointers, one for every 4 KiB
-page of the 32-bit address space.
+`read_view` and `write_view` each point at where guest address 0 is in a
+stretch of the host's address space of 4 GiB and one 4 KiB page more, the
+guest's whole address space with each address at its own offset, one
+stretch for reads and one for writes. Each access is a load or store at the
+view plus the 32-bit address, in guest (little-endian) order. An access at
+the very top runs into the extra page rather than wrapping around.
 
-- A non-null entry points to the page's bytes, in guest (little-endian)
-  order. The code reads or writes that page directly.
-- A null entry sends every access to that page through the host's
-  `read8`/`read16`/`read32` or `write8`/`write16`/`write32` callbacks.
+Each access is volatile, made once and in the guest's order. A guest byte
+has a host address in each view, so the compiler can't tell that a read is
+of what a write before it wrote: a loop it vectorized after checking at run
+time that the two don't overlap read ahead of its own writes.
 
-An access that crosses a page boundary also goes to the host.
+The host maps each page of a view from the memory the guest's page holds, or
+leaves it unmapped, and lets accesses read it, read and write it, or neither.
+An access to a page it can't reach faults. The host catches the fault (a
+signal handler or a vectored exception handler), does what the access needs,
+such as writing back what the GPU drew there, noting what changed or mapping
+a page for memory that isn't there, opens the page or leaves it as it is,
+and has the access go again. `recomp_abi::view` does the system's part of
+that. Views need host pages of 4 KiB, one per guest page: a host whose pages
+are bigger, such as Android in 16 KiB mode, can't make them
+(`view::supported` says why) and runs the guest's code another way, such as
+in an interpreter. An access that crosses into a page it can't reach faults on that page,
+so the host checks the page after the one faulting too.
 
-The two tables are separate so that one page can have a direct read path and
-still send its writes to the host. Leave a page's entry null in any table
-where the host has to see the access:
+Where the system allows it, the host can instead let one access through a
+page it keeps closed (`Fault::Once`), for an access beside what it watches
+there: on x86-64 Windows the page opens for that one instruction, and on
+AArch64 Linux and Android the handler does the load or store itself. The
+handler is told whether it may, and must then sync whatever the widest access
+(`WIDEST_ACCESS`, 16 bytes) from the fault address could reach.
+
+The two views are separate so that one page can be read directly and still
+fault on writes. Keep a page closed in any view where the host has to see
+the access:
 
 - I/O;
 - memory the host watches for changes, such as textures or command lists;
 - memory that is not mapped.
 
-The code looks a page up once for several loads or stores at the same
-register plus a constant. It keeps what it found until the register
-changes, the code reaches a label, or it calls the host for anything but
-memory. Inside the memory callbacks the host may fill entries in, such as a
-page it watched that has just been written, but it must not empty an entry
-or point it elsewhere. That waits until `interpret`, `lookup` or `svc`, or
-until the code returns.
+The code may take a pointer into a view once for several loads or stores at
+the same register plus a constant, and use it until the register changes.
+The host may change what a page of a view maps or lets through at any time,
+in handling a fault too, since the code looks the page up again on every
+access.
 
 ## Host callbacks
 
 ```c
 typedef struct Host {
-    uint8_t (*read8)(Context *, uint32_t);
-    uint16_t (*read16)(Context *, uint32_t);
-    uint32_t (*read32)(Context *, uint32_t);
-    void (*write8)(Context *, uint32_t, uint8_t);
-    void (*write16)(Context *, uint32_t, uint16_t);
-    void (*write32)(Context *, uint32_t, uint32_t);
     void (*interpret)(Context *, uint32_t address, uint32_t opcode);
     Code (*lookup)(Context *, uint32_t address);
     void (*svc)(Context *, uint32_t number);
 } Host;
 ```
 
-- **Memory callbacks.** These handle every access the page tables do not.
-  The address may be unaligned.
 - **`interpret`.** It runs one instruction that the recompiler left alone,
   such as an unusual coprocessor access. `address` is the instruction's
   address. `opcode` is the instruction as the recompiler saw it. The host:
@@ -389,8 +406,7 @@ touch it. The code answers a WaitSynchronizationN when all of these hold:
 
 - `wait_at` is the address after the `svc`, with bit 0 set for Thumb;
 - `budget` is greater than `held_floor`;
-- `r2`, the count, is 1, and the word `r1` points at is `held`, read
-  where the page tables reach it directly, in one page.
+- `r2`, the count, is 1, and the word `r1` points at is `held`.
 
 Then it adds one to `holding` and gives 0 in `r0` and `r1`, the result and
 the index. It answers a ReleaseMutex when `release_at` is the address after
@@ -562,8 +578,8 @@ int run(Context *ctx, int32_t budget) {
 }
 ```
 
-A working host also fills in the page tables, `vfp`, `fpscr`, `tls` and
-`host`, and implements the memory callbacks and `interpret`. A host that runs
+A working host also sets up the views and handles their faults, fills in
+`vfp`, `fpscr`, `tls` and `host`, and implements `interpret`. A host that runs
 svcs in place does in its `svc` callback what its loop would do with an
 `EXIT_SVC`, and lets the code go on whenever the guest would simply carry on.
 Zakuro's does that for every svc that only touches the kernel.
