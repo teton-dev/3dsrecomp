@@ -323,7 +323,7 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
     }
 }
 
-static HOST: Host = Host { interpret, lookup, svc };
+static HOST: Host = Host::for_views(interpret, lookup, svc);
 
 thread_local! {
     /// the memory whose views the code running on this thread faults in.

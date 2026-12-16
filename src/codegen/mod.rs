@@ -93,7 +93,8 @@ fn call(out: &mut String, scope: &Scope, link: u32, target: u32, thumb: bool) ->
 
 /// the words a load or store multiple moves, from p up, a destination for
 /// each when loading and a value for each when storing, both as C, through
-/// one pointer into a view for all of them.
+/// one span for all of them, which code compiled with page tables checks
+/// for each, going the usual way where the look found no page.
 fn words(out: &mut String, load: bool, words: &[String]) {
     let bytes = words.len() * 4;
     if let [word] = words {
@@ -108,12 +109,14 @@ fn words(out: &mut String, load: bool, words: &[String]) {
     if load {
         emit!(out, "    {{ const uint8_t *span = mem_read_span(ctx, p, {bytes}u);");
         for (i, destination) in words.iter().enumerate() {
-            emit!(out, "    {destination} = load32(span + {});", i * 4);
+            let delta = i * 4;
+            emit!(out, "    {destination} = SPAN_READ32(span, {delta}, p + {delta}u);");
         }
     } else {
         emit!(out, "    {{ uint8_t *span = mem_write_span(ctx, p, {bytes}u);");
         for (i, value) in words.iter().enumerate() {
-            emit!(out, "    store32(span + {}, {value});", i * 4);
+            let delta = i * 4;
+            emit!(out, "    SPAN_WRITE32(span, {delta}, p + {delta}u, {value});");
         }
     }
     emit!(out, "    }}");
@@ -371,6 +374,7 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
 
     emit!(tables, "RECOMP_EXPORT const uint32_t recomp_abi = RECOMP_ABI;");
     emit!(tables, "RECOMP_EXPORT const uint32_t recomp_generation = {}u;", recomp_abi::GENERATION);
+    emit!(tables, "RECOMP_EXPORT const uint32_t recomp_memory = RECOMP_MEMORY;");
     emit!(tables, "RECOMP_EXPORT const uint32_t recomp_module_count = {};", units.len() - 1);
     emit!(tables, "RECOMP_EXPORT const Module recomp_modules[] = {{\n{modules}}};");
     emit!(tables, "RECOMP_EXPORT const Origins recomp_origins[] = {{\n{origins}}};");
@@ -624,10 +628,10 @@ mod tests {
         let files = files(&[0xE92D_4030, 0xED2D_8B02, 0xECBD_8B02, 0xE8BD_8030], &[]);
         let code = &files["code000.c"];
         assert!(code.contains("mem_write_span(ctx, p, 12u)"));
-        assert!(code.contains("store32(span + 8, reg14_);"));
+        assert!(code.contains("SPAN_WRITE32(span, 8, p + 8u, reg14_);"));
         assert!(code.contains("mem_write_span(ctx, p, 8u)"));
         assert!(code.contains("mem_read_span(ctx, p, 12u)"));
-        assert!(code.contains("next = load32(span + 8);"));
+        assert!(code.contains("next = SPAN_READ32(span, 8, p + 8u);"));
         assert!(code.contains("RETURN_TO_A(next);"));
 
         compiles("transfers", &files, &["code000.c"]);
@@ -753,7 +757,7 @@ mod tests {
         unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
             (*((*ctx).user as *const Library)).lookup(address)
         }
-        static HOST: Host = Host { interpret, lookup, svc };
+        static HOST: Host = Host::for_views(interpret, lookup, svc);
 
         let words: [u32; 18] = [
             // f: push {lr}, mov r0, #0, bl g, add r0, r0, #1, bl h,
@@ -882,7 +886,7 @@ mod tests {
         unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
             (*((*ctx).user as *const Library)).lookup(address)
         }
-        static HOST: Host = Host { interpret, lookup, svc };
+        static HOST: Host = Host::for_views(interpret, lookup, svc);
 
         // r0 the state, r1 the words after the first, r5 the multiplier:
         // mov r2, #1
@@ -966,10 +970,125 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// the same loop compiled with page tables, its state on a page the
+    /// read table has and the write table hasn't: each read goes to the
+    /// page, each write to the host, and the code says it was compiled so.
+    #[cfg(feature = "host")]
+    #[test]
+    fn code_compiled_with_page_tables_goes_through_them() {
+        use recomp_abi::{Code, Context, Host, Library, Memory, EXIT_NONE};
+        use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+        const STATE: u32 = 0x0810_0000;
+        const LENGTH: usize = 624;
+        const MULTIPLIER: u32 = 0x6C07_8965;
+        // the state page, which the host writes for the code
+        static PAGE: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static WRITES: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn interpret(_: *mut Context, _: u32, _: u32) {
+            panic!("nothing to interpret");
+        }
+        unsafe extern "C" fn svc(_: *mut Context, _: u32) {
+            panic!("no svcs");
+        }
+        unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
+            (*((*ctx).user as *const Library)).lookup(address)
+        }
+        unsafe extern "C" fn read(_: *mut Context, address: u32) -> u32 {
+            panic!("a read of 0x{address:08X} the read table has the page for");
+        }
+        unsafe extern "C" fn write(_: *mut Context, address: u32, value: u32) {
+            assert_eq!(address & !0xFFF, STATE, "a write off the state page");
+            WRITES.fetch_add(1, Ordering::Relaxed);
+            PAGE.load(Ordering::Relaxed).add((address & 0xFFF) as usize).cast::<u32>().write_unaligned(value);
+        }
+        static HOST: Host = Host { read32: Some(read), write32: Some(write), ..Host::for_views(interpret, lookup, svc) };
+
+        // as in a_read_sees_the_write_before_it_through_the_other_view
+        let words: [u32; 10] =
+            [0xE3A0_2001, 0xE080_3102, 0xE513_C004, 0xE02C_CF2C, 0xE02C_259C, 0xE583_C000, 0xE282_2001, 0xE251_1001, 0x1AFF_FFF7, 0xE12F_FF1E];
+        let program = Program {
+            text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
+            seeds: vec![(BASE, Source::Entry)],
+            slots: None,
+        };
+        let library = library_reaching("tables", &program, Memory::PageTables);
+        assert_eq!(library.memory(), Memory::PageTables);
+
+        let mut state = vec![0u8; 0x1000];
+        PAGE.store(state.as_mut_ptr(), Ordering::Relaxed);
+        let seed = 0x208A_ED6Au32;
+        state[..4].copy_from_slice(&seed.to_le_bytes());
+        let mut reads = vec![std::ptr::null_mut::<u8>(); 1 << 20];
+        reads[(STATE >> 12) as usize] = state.as_mut_ptr();
+        let writes = vec![std::ptr::null_mut::<u8>(); 1 << 20];
+
+        let (mut vfp, mut fpscr) = ([0u32; 32], 0u32);
+        let mut ctx = Context {
+            r: [0; 16],
+            n: 0,
+            z: 0,
+            c: 0,
+            v: 0,
+            q: 0,
+            thumb: 0,
+            ge: 0,
+            exclusive: 0,
+            budget: i32::MAX,
+            exit: EXIT_NONE,
+            svc: 0,
+            depth: 0,
+            exclusive_address: 0,
+            tls: 0,
+            read_view: reads.as_ptr() as *mut u8,
+            write_view: writes.as_ptr() as *mut u8,
+            vfp: vfp.as_mut_ptr(),
+            fpscr: &mut fpscr,
+            host: &HOST,
+            user: &library as *const Library as *mut std::ffi::c_void,
+            stack_limit: recomp_abi::stack_limit(),
+            tick_end: 0,
+            tick_last: 0,
+            tick_floor: i32::MAX,
+            tick_cost: 0,
+            tick_at: recomp_abi::NO_TICKS,
+            ticks: 0,
+            wait_at: recomp_abi::NO_TICKS,
+            release_at: recomp_abi::NO_TICKS,
+            held: 0,
+            holding: 0,
+            held_floor: recomp_abi::NOTHING_HELD,
+            done: 0,
+            trail: [0; recomp_abi::TRAIL],
+        };
+        const DONE: u32 = 0x0020_0000;
+        (ctx.r[0], ctx.r[1], ctx.r[5], ctx.r[14], ctx.r[15]) = (STATE, LENGTH as u32 - 1, MULTIPLIER, DONE, BASE);
+        let code = library.lookup(BASE).expect("code for the loop");
+        // SAFETY: the code came from the library, and the context has what
+        // it needs
+        let back = unsafe { code(&mut ctx) };
+        assert_eq!((ctx.exit, back), (EXIT_NONE, DONE));
+        assert_eq!(WRITES.load(Ordering::Relaxed), LENGTH as u32 - 1);
+
+        let mut want = vec![seed];
+        for i in 1..LENGTH as u32 {
+            let last = want[want.len() - 1];
+            want.push(MULTIPLIER.wrapping_mul(last ^ (last >> 30)).wrapping_add(i));
+        }
+        let got: Vec<u32> = state.chunks(4).take(LENGTH).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+        assert_eq!(got, want);
+    }
+
     /// the code for program, built and loaded, in a folder named after test
     /// while it builds.
     #[cfg(feature = "host")]
     fn library(test: &str, program: &Program) -> recomp_abi::Library {
+        library_reaching(test, program, recomp_abi::Memory::Views)
+    }
+
+    /// library, with the code compiled to reach memory as memory says.
+    #[cfg(feature = "host")]
+    fn library_reaching(test: &str, program: &Program, memory: recomp_abi::Memory) -> recomp_abi::Library {
         let analysis = discover::analyze(program);
         let units = [Unit { module: None, program, analysis: &analysis }];
         let files = generate(&units, &[]);
@@ -980,7 +1099,8 @@ mod tests {
         }
         let sources: Vec<String> = files.iter().map(|(name, _)| name.clone()).filter(|name| name.ends_with(".c")).collect();
         let path = dir.join(recomp_abi::library_name(1));
-        let compiler = crate::compile::check(None).expect("a C compiler");
+        let mut compiler = crate::compile::check(None).expect("a C compiler");
+        compiler.leading.extend(memory.compiler_flags().iter().map(|flag| flag.to_string()));
         crate::compile::compile(&compiler, &dir, &sources, &path, &|_, _, _| true, false).unwrap();
         let library = recomp_abi::Library::open(&path).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -1008,7 +1128,7 @@ mod tests {
         unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
             (*((*ctx).user as *const Library)).lookup(address)
         }
-        static HOST: Host = Host { interpret, lookup, svc };
+        static HOST: Host = Host::for_views(interpret, lookup, svc);
 
         // svc 0x28, mov r2, r0, svc 0x28, bx lr
         let words = [0xEF00_0028u32, 0xE1A0_2000, 0xEF00_0028, 0xE12F_FF1E];
@@ -1107,7 +1227,7 @@ mod tests {
         unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
             (*((*ctx).user as *const Library)).lookup(address)
         }
-        static HOST: Host = Host { interpret, lookup, svc };
+        static HOST: Host = Host::for_views(interpret, lookup, svc);
 
         // svc 0x25, mov r0, r5, svc 0x14, svc 0x28, bx lr
         let words = [0xEF00_0025u32, 0xE1A0_0005, 0xEF00_0014, 0xEF00_0028, 0xE12F_FF1E];

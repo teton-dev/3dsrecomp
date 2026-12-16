@@ -8,9 +8,10 @@ interface can run the code. This document calls that program the host.
 This page describes version 9 of the interface. Version 8 reached memory
 through two page tables, `read_pages` and `write_pages`, and sent every
 access they didn't reach to `read8` to `write32` callbacks in `Host`, where
-version 9 code reaches it through two views, see [Memory](#memory), and
-`Host` has no memory callbacks. Code made for 8 or before doesn't run on a
-host written for 9. Version 7 had no fields
+version 9 code reaches it through two views, see [Memory](#memory), unless
+it was compiled with page tables, which work as version 8's did, see
+[Page tables](#page-tables). Code made for 8 or before doesn't run on a host
+written for 9. Version 7 had no fields
 after `ticks`: its code asked the host for every WaitSynchronizationN and
 ReleaseMutex, where version 8 code can take and let go of a mutex the host
 lends it, see [A mutex lent](#a-mutex-lent), and its ticks left no
@@ -58,6 +59,7 @@ Zakuro does it on its own.
 | --- | --- | --- |
 | `recomp_abi` | `const uint32_t` | The interface version, `RECOMP_ABI` |
 | `recomp_generation` | `const uint32_t` | The code generator's version, missing before it was added |
+| `recomp_memory` | `const uint32_t` | `RECOMP_MEMORY`: 0 when the code reaches memory through views, 1 through page tables, see [Page tables](#page-tables). Missing means views |
 | `recomp_entry_count` | `const uint32_t` | Number of entries in the executable |
 | `recomp_entries` | `const Entry[]` | The executable's entries |
 | `recomp_module_count` | `const uint32_t` | Number of modules |
@@ -274,8 +276,8 @@ a page for memory that isn't there, opens the page or leaves it as it is,
 and has the access go again. `recomp_abi::view` does the system's part of
 that. Views need host pages of 4 KiB, one per guest page: a host whose pages
 are bigger, such as Android in 16 KiB mode, can't make them
-(`view::supported` says why) and runs the guest's code another way, such as
-in an interpreter. An access that crosses into a page it can't reach faults on that page,
+(`view::supported` says why), and runs code compiled with page tables
+instead. An access that crosses into a page it can't reach faults on that page,
 so the host checks the page after the one faulting too.
 
 Where the system allows it, the host can instead let one access through a
@@ -299,6 +301,27 @@ The host may change what a page of a view maps or lets through at any time,
 in handling a fault too, since the code looks the page up again on every
 access.
 
+### Page tables
+
+Code compiled with `RECOMP_PAGE_TABLES` defined (`Memory::PageTables`, whose
+`compiler_flags` give the define) is the same C, reaching memory the way
+version 8 did. `read_view` and `write_view` hold two page tables instead,
+`read_pages` and `write_pages` in `recomp.h`, each a host pointer for every
+4 KiB page, 2^20 of them, or null. An access to a page whose entry is null,
+or one that runs onto the next page, goes to the `read8` to `write32`
+callbacks of `Host`, which do it as the host's own bus would. Nothing faults.
+
+A pointer the code takes once for several accesses is null where the table
+had no page, and those accesses then go through the callbacks. It stays good
+while the register holds the same value, until the code next hands control
+to the host by a call, an svc or `interpret`: in between, a callback may give
+the code pages but never takes one away, so it must not set an entry to null
+or point it elsewhere. Elsewhere the host may change the tables as it likes.
+
+`recomp_abi::Memory::here` says which a system needs. A build for the system
+it runs on, `build::build` with no `memory` in its options, uses that; a
+build for another system says which.
+
 ## Host callbacks
 
 ```c
@@ -306,8 +329,18 @@ typedef struct Host {
     void (*interpret)(Context *, uint32_t address, uint32_t opcode);
     Code (*lookup)(Context *, uint32_t address);
     void (*svc)(Context *, uint32_t number);
+    /* for code compiled with page tables, see Page tables */
+    uint8_t (*read8)(Context *, uint32_t address);
+    uint16_t (*read16)(Context *, uint32_t address);
+    uint32_t (*read32)(Context *, uint32_t address);
+    void (*write8)(Context *, uint32_t address, uint8_t value);
+    void (*write16)(Context *, uint32_t address, uint16_t value);
+    void (*write32)(Context *, uint32_t address, uint32_t value);
 } Host;
 ```
+
+A host that only runs code compiled with views may leave the six memory
+callbacks null.
 
 - **`interpret`.** It runs one instruction that the recompiler left alone,
   such as an unusual coprocessor access. `address` is the instruction's

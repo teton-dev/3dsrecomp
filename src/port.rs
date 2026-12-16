@@ -61,6 +61,7 @@ use std::ptr::addr_of;
 extern "C" {
     static recomp_abi: u32;
     static recomp_generation: u32;
+    static recomp_memory: u32;
     static recomp_entry_count: u32;
     static recomp_entries: u8;
     static recomp_module_count: u32;
@@ -81,6 +82,7 @@ fn main() {
         )
         // so that functions a mod or an update changed run in the interpreter
         .with_origins(recomp_generation, addr_of!(recomp_origins) as *const c_void)
+        .with_memory(recomp_memory)
     };
     zakuro::run(Some(code));
 }

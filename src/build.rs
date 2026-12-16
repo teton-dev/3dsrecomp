@@ -40,6 +40,9 @@ pub struct Options<'a> {
     pub mods: Mods<'a>,
     /// the C compiler, the one CC names or the first there is when none.
     pub compiler: Option<compile::Compiler>,
+    /// how the code reaches memory, what this system can give it when none,
+    /// which a build for another system has to say.
+    pub memory: Option<abi::Memory>,
     /// compile below normal priority and leave a core, for a game being
     /// played meanwhile.
     pub background: bool,
@@ -145,7 +148,9 @@ pub fn generate(
 /// recompiles the title at rom into a library and returns where it ended
 /// up, installed when the options name no dir.
 pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> Result<PathBuf, String> {
-    let compiler = compile::check(options.compiler.as_ref())?;
+    let mut compiler = compile::check(options.compiler.as_ref())?;
+    let memory = options.memory.unwrap_or_else(abi::Memory::here);
+    compiler.leading.extend(memory.compiler_flags().iter().map(|flag| flag.to_string()));
     let stopped = || options.cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
     let pick = |title: &Title| options.dir.map(Path::to_owned).unwrap_or_else(|| cache_dir(title.program_id()));
     let generated = generate(rom, pick, options.overrides, options.mods, events)?;

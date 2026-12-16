@@ -78,6 +78,67 @@ pub struct Host {
     pub interpret: unsafe extern "C" fn(*mut Context, u32, u32),
     pub lookup: unsafe extern "C" fn(*mut Context, u32) -> Option<Code>,
     pub svc: unsafe extern "C" fn(*mut Context, u32),
+    /// from version 9, the accesses of code compiled with page tables where
+    /// the tables have no page, or across pages. code compiled with views
+    /// never calls them, so a host of only that code can leave them out.
+    pub read8: Option<unsafe extern "C" fn(*mut Context, u32) -> u8>,
+    pub read16: Option<unsafe extern "C" fn(*mut Context, u32) -> u16>,
+    pub read32: Option<unsafe extern "C" fn(*mut Context, u32) -> u32>,
+    pub write8: Option<unsafe extern "C" fn(*mut Context, u32, u8)>,
+    pub write16: Option<unsafe extern "C" fn(*mut Context, u32, u16)>,
+    pub write32: Option<unsafe extern "C" fn(*mut Context, u32, u32)>,
+}
+
+impl Host {
+    /// a host of code compiled with views only, which never asks it for
+    /// an access.
+    pub const fn for_views(
+        interpret: unsafe extern "C" fn(*mut Context, u32, u32),
+        lookup: unsafe extern "C" fn(*mut Context, u32) -> Option<Code>,
+        svc: unsafe extern "C" fn(*mut Context, u32),
+    ) -> Host {
+        Host { interpret, lookup, svc, read8: None, read16: None, read32: None, write8: None, write16: None, write32: None }
+    }
+}
+
+/// how code reaches guest memory, chosen when it is compiled, the C being
+/// the same either way: through views (see view::View), or through a host
+/// pointer for each 4 KiB page, null where the host handles the access, for
+/// a host whose pages are bigger than the guest's, which can't make views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Memory {
+    Views,
+    PageTables,
+}
+
+impl Memory {
+    /// what this system's code has to reach memory through: views where it
+    /// can make them, see view::supported.
+    pub fn here() -> Memory {
+        if view::supported().is_ok() {
+            Memory::Views
+        } else {
+            Memory::PageTables
+        }
+    }
+
+    /// what the compiler is told to compile the code reaching memory so.
+    pub fn compiler_flags(self) -> &'static [&'static str] {
+        match self {
+            Memory::Views => &[],
+            Memory::PageTables => &["-DRECOMP_PAGE_TABLES"],
+        }
+    }
+
+    /// recomp_memory as the code says it, which code made before it said
+    /// doesn't, reaching memory through views.
+    fn from_code(memory: u32) -> Result<Memory, String> {
+        match memory {
+            0 => Ok(Memory::Views),
+            1 => Ok(Memory::PageTables),
+            other => Err(format!("it reaches memory in a way this program doesn't know ({other})")),
+        }
+    }
 }
 
 #[repr(C)]
@@ -99,7 +160,9 @@ pub struct Context {
     pub exclusive_address: u32,
     pub tls: u32,
     /// from version 9, where guest address 0 is in the views loads and
-    /// stores go through, see view::View.
+    /// stores go through, see view::View, or, for code compiled with page
+    /// tables, the tables, a `*const *mut u8` with an entry for each 4 KiB
+    /// page, see Memory.
     pub read_view: *mut u8,
     pub write_view: *mut u8,
     pub vfp: *mut u32,
@@ -306,6 +369,8 @@ pub struct Linked {
     /// functions were made from, none for a program that doesn't give them.
     generation: u32,
     origins: *const c_void,
+    /// recomp_memory, how the code reaches memory, see Memory.
+    memory: u32,
 }
 
 impl Linked {
@@ -321,7 +386,17 @@ impl Linked {
         modules: *const c_void,
         module_count: u32,
     ) -> Linked {
-        Linked { program_id, abi, entries, count, modules, module_count, generation: 0, origins: std::ptr::null() }
+        Linked { program_id, abi, entries, count, modules, module_count, generation: 0, origins: std::ptr::null(), memory: 0 }
+    }
+
+    /// the same code compiled to reach memory as recomp_memory says, which
+    /// without this is through views.
+    ///
+    /// # Safety
+    ///
+    /// memory has to be the recomp_memory of the same code.
+    pub unsafe fn with_memory(self, memory: u32) -> Linked {
+        Linked { memory, ..self }
     }
 
     /// the same code with what its functions were made from, so that it is
@@ -363,6 +438,8 @@ pub struct Library {
     /// what the executable's functions and then each module's were made
     /// from, none for code of the generations before.
     origins: *const Origins,
+    /// how the code reaches memory.
+    memory: Memory,
     /// recomp_natives, which says whether the C library functions the code
     /// runs on the host do, null when it has none.
     natives: *mut u8,
@@ -394,6 +471,8 @@ impl Library {
                 module_count: *(symbol(b"recomp_module_count")? as *const u32),
                 generation: 0,
                 origins: std::ptr::null(),
+                // code made before it said reaches memory through views
+                memory: symbol(b"recomp_memory").map_or(0, |memory| *(memory as *const u32)),
             };
             let mut code = Library::linked(&linked)?;
             // libraries made before it said have none
@@ -414,6 +493,7 @@ impl Library {
         if !(OLDEST_ABI..=ABI).contains(&linked.abi) {
             return Err(format!("it was built for version {} of the interface, this is {ABI}", linked.abi));
         }
+        let memory = Memory::from_code(linked.memory)?;
         Ok(Library {
             entries: linked.entries as *const Entry,
             count: linked.count as usize,
@@ -427,10 +507,16 @@ impl Library {
             // the program says what it was made from, which generation 3 on
             // can, as a library is
             origins: if linked.generation >= 3 { linked.origins as *const Origins } else { std::ptr::null() },
+            memory,
             natives: std::ptr::null_mut(),
             #[cfg(feature = "load")]
             _library: None,
         })
+    }
+
+    /// how the code reaches memory, which a host has to give it so.
+    pub fn memory(&self) -> Memory {
+        self.memory
     }
 
     /// the version of the interface the code was made for, from OLDEST_ABI
@@ -471,7 +557,11 @@ impl Library {
 
     /// how many functions and modules there is code for.
     pub fn describe(&self) -> String {
-        format!("{} entry points, {} modules", self.count, self.module_count)
+        let memory = match self.memory {
+            Memory::Views => "views",
+            Memory::PageTables => "page tables",
+        };
+        format!("{} entry points, {} modules, memory through {memory}", self.count, self.module_count)
     }
 
     /// the code that can run from address, bit 0 set for Thumb, in the
@@ -624,7 +714,9 @@ int main(void) {
     AT(Context, wait_at); AT(Context, release_at); AT(Context, held); AT(Context, holding);
     AT(Context, held_floor); AT(Context, done); AT(Context, trail);
     SIZE(Host);
-    AT(Host, interpret); AT(Host, lookup); AT(Host, svc);
+    AT(Host, interpret); AT(Host, lookup); AT(Host, svc); AT(Host, read8); AT(Host, read16); AT(Host, read32);
+    AT(Host, write8); AT(Host, write16); AT(Host, write32);
+    AT(Context, read_pages); AT(Context, write_pages);
     SIZE(Entry);
     AT(Entry, address); AT(Entry, code);
     SIZE(Module);
@@ -640,6 +732,7 @@ int main(void) {
     AT(Origins, owners); AT(Origins, stale); AT(Origins, starts);
     printf("NO_ORIGIN %u\nNO_START %u\n", NO_ORIGIN, NO_START);
     printf("RECOMP_ABI %d\nRECOMP_STOPPED %u\nRECOMP_TRAIL %d\n", RECOMP_ABI, RECOMP_STOPPED, RECOMP_TRAIL);
+    printf("RECOMP_MEMORY %d\n", RECOMP_MEMORY);
     printf("EXIT_NONE %d\nEXIT_SVC %d\nEXIT_BUDGET %d\nEXIT_UNWIND %d\n", EXIT_NONE, EXIT_SVC, EXIT_BUDGET, EXIT_UNWIND);
     return 0;
 }
@@ -692,6 +785,7 @@ int main(void) {
             abi: ABI,
             generation: GENERATION,
             origins: &origins,
+            memory: Memory::Views,
             natives: std::ptr::null_mut(),
             #[cfg(feature = "load")]
             _library: None,
@@ -739,6 +833,7 @@ int main(void) {
             abi: ABI,
             generation: GENERATION,
             origins: &origins,
+            memory: Memory::Views,
             natives: std::ptr::null_mut(),
             #[cfg(feature = "load")]
             _library: None,
@@ -844,7 +939,10 @@ int main(void) {
         at!(lines, Context, r, n, z, c, v, q, thumb, ge, exclusive, budget, exit, svc, depth, exclusive_address, tls,
             read_view, write_view, vfp, fpscr, host, user, stack_limit, tick_end, tick_last, tick_floor, tick_cost, tick_at, ticks,
             wait_at, release_at, held, holding, held_floor, done, trail);
-        at!(lines, Host, interpret, lookup, svc);
+        at!(lines, Host, interpret, lookup, svc, read8, read16, read32, write8, write16, write32);
+        // the tables of code compiled with page tables are where the views are
+        lines.push(format!("Context.read_pages {}", offset_of!(Context, read_view)));
+        lines.push(format!("Context.write_pages {}", offset_of!(Context, write_view)));
         at!(lines, Entry, address, code);
         at!(lines, Module, name, base, size, count, entries);
         at!(lines, Piece, start, end, hash);
@@ -856,6 +954,9 @@ int main(void) {
         lines.push(format!("RECOMP_ABI {ABI}"));
         lines.push(format!("RECOMP_STOPPED {STOPPED}"));
         lines.push(format!("RECOMP_TRAIL {TRAIL}"));
+        // views, without RECOMP_PAGE_TABLES
+        assert_eq!(Memory::from_code(0), Ok(Memory::Views));
+        lines.push("RECOMP_MEMORY 0".to_owned());
         for (name, value) in
             [("EXIT_NONE", EXIT_NONE), ("EXIT_SVC", EXIT_SVC), ("EXIT_BUDGET", EXIT_BUDGET), ("EXIT_UNWIND", EXIT_UNWIND)]
         {
