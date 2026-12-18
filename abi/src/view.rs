@@ -478,19 +478,56 @@ mod os {
     static mut PREVIOUS_SEGV: Option<libc::sigaction> = None;
     static mut PREVIOUS_BUS: Option<libc::sigaction> = None;
 
+    /// what handling a fault can call into: the host's GPU sync, and in it
+    /// a driver that reserves tens of KiB of stack for a single call. The
+    /// faulting thread's own stack can't be counted on for that: on
+    /// Android it overflowed in the Adreno driver's vkCmdFillBuffer.
+    const HANDLER_STACK_BYTES: usize = 8 << 20;
+
+    /// gives the calling thread a stack for the handler, once. The system
+    /// keeps using it for the thread's signals, so it is never unmapped.
+    fn handler_stack() -> io::Result<()> {
+        thread_local! {
+            static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if READY.get() {
+            return Ok(());
+        }
+        // SAFETY: an anonymous mapping of its own, handed to sigaltstack
+        unsafe {
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                HANDLER_STACK_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            );
+            if base == libc::MAP_FAILED {
+                return Err(last());
+            }
+            let stack = libc::stack_t { ss_sp: base, ss_flags: 0, ss_size: HANDLER_STACK_BYTES };
+            if libc::sigaltstack(&stack, std::ptr::null_mut()) != 0 {
+                let error = last();
+                libc::munmap(base, HANDLER_STACK_BYTES);
+                return Err(error);
+            }
+        }
+        READY.set(true);
+        Ok(())
+    }
+
     pub fn install() -> io::Result<()> {
         static ONCE: std::sync::Once = std::sync::Once::new();
         let mut result = Ok(());
         ONCE.call_once(|| {
             // SAFETY: handlers installed once, the old ones kept for faults
-            // that aren't ours. not SA_ONSTACK: handling a fault can call far
-            // into the host, more than an alternate stack holds, and the
-            // thread's own stack has room, the code having faulted there
+            // that aren't ours. SA_ONSTACK: they run on handler_stack
             unsafe {
                 for (signal, previous) in [(libc::SIGSEGV, &raw mut PREVIOUS_SEGV), (libc::SIGBUS, &raw mut PREVIOUS_BUS)] {
                     let mut action: libc::sigaction = std::mem::zeroed();
                     action.sa_sigaction = on_signal as *const () as usize;
-                    action.sa_flags = libc::SA_SIGINFO;
+                    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
                     libc::sigemptyset(&mut action.sa_mask);
                     let mut old: libc::sigaction = std::mem::zeroed();
                     if libc::sigaction(signal, &action, &mut old) != 0 {
@@ -501,7 +538,10 @@ mod os {
                 }
             }
         });
-        result
+        result?;
+        // every thread that runs recompiled code asks again, the stack
+        // being per thread
+        handler_stack()
     }
 
     extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
