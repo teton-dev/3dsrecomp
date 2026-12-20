@@ -91,6 +91,21 @@ fn sync_out(set: Set, budget: bool) -> String {
     format!("#undef SYNC_OUT\n#define SYNC_OUT() do {{ {stores}}} while (0)\n")
 }
 
+/// a SYNC_IN that reloads only the locals in set, and the budget when the
+/// function counts one. view / page-table pointers never change during a run
+/// and are not reloaded.
+fn sync_in(set: Set, budget: bool) -> String {
+    let mut loads = String::new();
+    for index in (0..=FPSCR).filter(|index| set & (1 << index) != 0) {
+        let (name, _, home) = local(index);
+        write!(loads, "{name} = {home}; ").unwrap();
+    }
+    if budget {
+        loads.push_str("budget_ = ctx->budget; ");
+    }
+    format!("#undef SYNC_IN\n#define SYNC_IN() do {{ {loads}}} while (0)\n")
+}
+
 /// how a local is used where it appears.
 #[derive(Clone, Copy, PartialEq)]
 enum Use {
@@ -334,10 +349,10 @@ fn scan(line: &str, used: &mut Set, blocks: &mut Blocks) -> Line {
         }
         let guarded = blocks.guarded();
         match &rest[..word] {
-            b"CALL" | b"CALL_RETURNING" | b"INTERPRET" | b"SVC" | b"SVC_TICK" | b"SVC_WAIT" | b"SVC_RELEASE" => {
+            b"CALL" | b"CALL_RETURNING" | b"CALL_DIRECT" | b"INTERPRET" | b"SVC" | b"SVC_TICK" | b"SVC_WAIT" | b"SVC_RELEASE" => {
                 events.push((Event::Sync, guarded))
             }
-            b"RETURN" | b"RETURN_TO" | b"RETURN_TO_A" | b"RETURN_TO_T" | b"TAIL_CALL" => events.push((Event::Leave, guarded)),
+            b"RETURN" | b"RETURN_TO" | b"RETURN_TO_A" | b"RETURN_TO_T" | b"TAIL_CALL" | b"TAIL_CALL_DIRECT" => events.push((Event::Leave, guarded)),
             b"JUMP_TO" => events.push((Event::Dispatch, guarded)),
             b"BLOCK" => events.push((Event::Budget, guarded)),
             b"goto" if rest.starts_with(b"goto dispatch;") => {
@@ -366,7 +381,9 @@ pub fn keep(body: &str) -> String {
     let mut used: Set = 0;
     let mut blocks = Blocks::default();
     let lines: Vec<Line> = body.lines().map(|line| scan(line, &mut used, &mut blocks)).collect();
-    let budget = lines.iter().any(|line| line.events.iter().any(|(event, _)| matches!(event, Event::Budget)));
+    let budget = lines
+        .iter()
+        .any(|line| line.events.iter().any(|(event, _)| matches!(event, Event::Budget)) || line.text.contains("BUDGET_LEFT"));
 
     // which locals the context may be behind on where each line starts,
     // and what each line's syncs store. a jump to a label carries what it
@@ -469,42 +486,94 @@ pub fn keep(body: &str) -> String {
         }
     }
 
+    // a block the budget stops stores what is behind there and still read
+    // from there on, r15 aside, which the way out sets.
+    let exits: Vec<Option<Set>> =
+        (0..lines.len()).map(|i| budgets[i].map(|behind| behind & live_at_budget[i] & !(1 << 15))).collect();
+
+    // which C local variables are actually read after each Event::Sync (either
+    // by code directly or by a subsequent SYNC_OUT / budget exit), so SYNC_IN
+    // reloads only what this function still needs before its next sync.
+    let mut local_live_in = vec![0 as Set; lines.len()];
+    let mut live_after_sync: Vec<Option<Set>> = vec![None; lines.len()];
+    loop {
+        let mut changed = false;
+        for (i, line) in lines.iter().enumerate().rev() {
+            let mut live = if falls[i] { local_live_in.get(i + 1).copied().unwrap_or(0) } else { 0 };
+            let mut sync_live: Option<Set> = None;
+            let (mut reads, mut kills): (Set, Set) = (0, 0);
+            for (event, guarded) in line.events.iter().rev() {
+                if !matches!(event, Event::Read(_) | Event::Write(..)) {
+                    live = (live & !kills) | reads;
+                    (reads, kills) = (0, 0);
+                }
+                match event {
+                    Event::Read(index) => reads |= 1 << index,
+                    Event::Write(index, whole) => {
+                        if *whole && !guarded {
+                            kills |= 1 << index;
+                        }
+                    }
+                    Event::Boundary => {}
+                    Event::Sync => {
+                        let synced = stores[i].unwrap_or(0);
+                        let needed = if *guarded { live | synced } else { live };
+                        *sync_live.get_or_insert(0) |= needed;
+                        live = if *guarded { live | synced } else { synced };
+                    }
+                    Event::Leave | Event::Dispatch => {
+                        let synced = stores[i].unwrap_or(0);
+                        live = if *guarded { live | synced } else { synced };
+                    }
+                    Event::Goto(label) => {
+                        let there = labels.get(label.as_str()).map_or(all, |&target| local_live_in[target]);
+                        live = if *guarded { live | there } else { there };
+                    }
+                    Event::Budget => {
+                        live |= exits[i].unwrap_or(0);
+                    }
+                }
+            }
+            live_after_sync[i] = sync_live;
+            live = (live & !kills) | reads;
+            if local_live_in[i] | live != local_live_in[i] {
+                local_live_in[i] |= live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     let mut prologue = String::new();
     for index in (0..FPSCR).filter(|index| used & (1 << index) != 0) {
         let (name, kind, home) = local(index);
         writeln!(prologue, "    {kind} {name} = {home};").unwrap();
     }
-    let mut loads: Vec<String> = (0..FPSCR)
-        .filter(|index| used & (1 << index) != 0)
-        .map(|index| {
-            let (name, _, home) = local(index);
-            format!("{name} = {home};")
-        })
-        .collect();
-    writeln!(prologue, "#undef SYNC_OUT\n#undef SYNC_IN").unwrap();
+    writeln!(prologue, "#undef SYNC_OUT").unwrap();
     if used & (1 << FPSCR) != 0 {
         writeln!(prologue, "    uint32_t fpscr_ = *ctx->fpscr;\n#undef FPSCR\n#define FPSCR(c) fpscr_").unwrap();
-        loads.push("fpscr_ = *ctx->fpscr;".to_owned());
     }
     if budget {
         writeln!(prologue, "    int32_t budget_ = ctx->budget;\n#undef BUDGET_LEFT\n#define BUDGET_LEFT budget_").unwrap();
-        loads.push("budget_ = ctx->budget;".to_owned());
     }
-    // the views only ever get read, and anything that could change which
-    // ones the code uses is something it syncs around
+    // view and page-table pointers are constant for the entire run, so keep
+    // them in locals once and never reload them in SYNC_IN. in unified view
+    // mode reads and writes share one local register.
     if body.contains("mem_") {
+        writeln!(prologue, "#ifdef RECOMP_PAGE_TABLES").unwrap();
         writeln!(prologue, "    uint8_t *read_view_ = ctx->read_view, *write_view_ = ctx->write_view;").unwrap();
         writeln!(prologue, "#undef READ_VIEW\n#undef WRITE_VIEW\n#define READ_VIEW(c) read_view_\n#define WRITE_VIEW(c) write_view_").unwrap();
-        loads.push("read_view_ = ctx->read_view; write_view_ = ctx->write_view;".to_owned());
+        writeln!(prologue, "#else").unwrap();
+        writeln!(prologue, "    uint8_t *read_view_ = ctx->read_view;").unwrap();
+        writeln!(prologue, "#undef READ_VIEW\n#undef WRITE_VIEW\n#define READ_VIEW(c) read_view_\n#define WRITE_VIEW(c) read_view_").unwrap();
+        writeln!(prologue, "#endif").unwrap();
     }
-    writeln!(prologue, "#define SYNC_IN() do {{ {} }} while (0)", loads.join(" ")).unwrap();
+    prologue.push_str(&sync_in(all, budget));
 
-    // a block the budget stops stores what is behind there and still read
-    // from there on, r15 aside, which the way out sets. the blocks share a
-    // way out for each such set, the most common ones, and the rest share
-    // one that stores what any of them needs
-    let exits: Vec<Option<Set>> =
-        (0..lines.len()).map(|i| budgets[i].map(|behind| behind & live_at_budget[i] & !(1 << 15))).collect();
+    // the blocks share a way out for each exit set, the most common ones,
+    // and the rest share one that stores what any of them needs
     let mut counts: BTreeMap<Set, usize> = BTreeMap::new();
     for set in exits.iter().flatten() {
         *counts.entry(*set).or_default() += 1;
@@ -520,6 +589,7 @@ pub fn keep(body: &str) -> String {
 
     let mut out = prologue;
     let mut defined = 0;
+    let mut defined_in = all;
     out.push_str(&sync_out(0, budget));
     for (i, line) in lines.iter().enumerate() {
         if line.text.trim() == "OUT_OF_BUDGET();" {
@@ -532,6 +602,15 @@ pub fn keep(body: &str) -> String {
         if let Some(set) = stores[i].filter(|set| *set != defined) {
             out.push_str(&sync_out(set, budget));
             defined = set;
+        }
+        if line.text.trim() == "RETURNED_ELSEWHERE();" {
+            if defined_in != all {
+                out.push_str(&sync_in(all, budget));
+                defined_in = all;
+            }
+        } else if let Some(set) = live_after_sync[i].filter(|set| *set != defined_in) {
+            out.push_str(&sync_in(set, budget));
+            defined_in = set;
         }
         match exits[i] {
             Some(set) => {
@@ -582,6 +661,21 @@ mod tests {
         assert_eq!(
             sync_before(&kept, "CALL_RETURNING(f_00200000"),
             "#define SYNC_OUT() do { ctx->r[4] = reg4_; ctx->r[14] = reg14_; ctx->r[15] = reg15_; ctx->budget = budget_; } while (0)"
+        );
+        // SYNC_IN after f_00200000 reloads only live r4 and budget (r14 is not
+        // touched before f_00300000, which reloads r14 after itself)
+        let at_first = kept.find("CALL_RETURNING(f_00200000").unwrap();
+        let in_first = kept[..at_first].rfind("#define SYNC_IN() ").unwrap();
+        assert_eq!(
+            kept[in_first..].lines().next().unwrap(),
+            "#define SYNC_IN() do { reg4_ = ctx->r[4]; budget_ = ctx->budget; } while (0)"
+        );
+        // SYNC_IN after f_00300000 reloads only live r14 and budget (not dead r0/r4/r15)
+        let at_second = kept.find("CALL_RETURNING(f_00300000").unwrap();
+        let in_second = kept[..at_second].rfind("#define SYNC_IN() ").unwrap();
+        assert_eq!(
+            kept[in_second..].lines().next().unwrap(),
+            "#define SYNC_IN() do { reg14_ = ctx->r[14]; budget_ = ctx->budget; } while (0)"
         );
         assert_eq!(sync_before(&kept, "CALL_RETURNING(f_00300000"), "#define SYNC_OUT() do { ctx->r[0] = reg0_; ctx->budget = budget_; } while (0)");
         assert_eq!(sync_before(&kept, "RETURN();"), "#define SYNC_OUT() do { ctx->r[15] = reg15_; ctx->budget = budget_; } while (0)");

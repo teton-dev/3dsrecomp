@@ -50,8 +50,22 @@ const MOST: i64 = 512;
 
 /// the words in the C of an instruction that hand control to the host or to
 /// other code, after which the locals are read again.
-const TURNS: &[&str] =
-    &["CALL(", "CALL_RETURNING(", "SVC(", "SVC_TICK(", "SVC_WAIT(", "SVC_RELEASE(", "INTERPRET(", "RETURN", "JUMP_TO(", "VFP_VECTOR(", "OUT_OF_BUDGET", "SYNC_"];
+const TURNS: &[&str] = &[
+    "CALL(",
+    "CALL_RETURNING(",
+    "CALL_DIRECT(",
+    "TAIL_CALL_DIRECT(",
+    "SVC(",
+    "SVC_TICK(",
+    "SVC_WAIT(",
+    "SVC_RELEASE(",
+    "INTERPRET(",
+    "RETURN",
+    "JUMP_TO(",
+    "VFP_VECTOR(",
+    "OUT_OF_BUDGET",
+    "SYNC_",
+];
 
 /// whether an instruction's C lets the host or other code run.
 fn turns(text: &str) -> bool {

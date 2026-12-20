@@ -161,16 +161,18 @@ pub enum Fault {
     /// the access goes through the page of a view at host address page
     /// this once, the page staying as it is for the next: the page the
     /// fault was at, or for an access running onto the next page, that
-    /// one. alias is where the same page is open to the host.
+    /// one. alias is where the same page is open to the host, or null to
+    /// discard a write to a read-only or unmapped page without modifying it.
     Once { page: usize, alias: *mut u8 },
     /// not the host's to handle.
     Not,
 }
 
 /// what handles a fault at a host address in a view, the access starting
-/// there or just before. once says whether the system can let this access
-/// through a page once, see Fault::Once, which the handler gives only then.
-pub type FaultHandler = fn(address: usize, once: bool) -> Fault;
+/// there or just before. write says whether the faulting access is a store,
+/// and once says whether the system can let this access through a page once,
+/// see Fault::Once, which the handler gives only then.
+pub type FaultHandler = fn(address: usize, write: bool, once: bool) -> Fault;
 
 /// whether this system can let an access through a page once, for some
 /// accesses at least: the plain loads and stores of AArch64, any on x86-64
@@ -221,7 +223,7 @@ pub fn on_fault(handler: FaultHandler) -> io::Result<()> {
 }
 
 /// the fault at a host address, which the system's handler hands over.
-fn fault(address: usize, once: bool) -> Fault {
+fn fault(address: usize, write: bool, once: bool) -> Fault {
     if !in_a_view(address) {
         return Fault::Not;
     }
@@ -231,7 +233,7 @@ fn fault(address: usize, once: bool) -> Fault {
     }
     // SAFETY: only FaultHandlers are stored there
     let handler: FaultHandler = unsafe { std::mem::transmute::<usize, FaultHandler>(handler) };
-    match handler(address, once) {
+    match handler(address, write, once) {
         Fault::Once { .. } if !once => {
             log_once("the host let an access through once where it can't be");
             Fault::Not
@@ -590,7 +592,9 @@ mod os {
         machine: KernelMachine,
     }
 
-    /// the start of the kernel's sigcontext, all that handled uses.
+    /// the kernel's sigcontext on AArch64 (arch/arm64/include/uapi/asm/
+    /// sigcontext.h), including the __reserved extension area where the
+    /// kernel places esr_context for data aborts.
     #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
     #[repr(C, align(16))]
     struct KernelMachine {
@@ -598,6 +602,9 @@ mod os {
         regs: [u64; 31],
         sp: u64,
         pc: u64,
+        pstate: u64,
+        _pad: u64,
+        reserved: [u8; 4096],
     }
 
     // where the kernel puts them: 8 + 8 + 24 + 128, rounded up to 16
@@ -605,7 +612,34 @@ mod os {
     const _: () = {
         assert!(std::mem::offset_of!(KernelContext, machine) == 176);
         assert!(std::mem::offset_of!(KernelMachine, pc) == 264);
+        assert!(std::mem::offset_of!(KernelMachine, reserved) == 288);
     };
+
+    /// reads ESR_EL1 from the kernel's esr_context record in sigcontext.__reserved,
+    /// returning Some(true) for a write data abort (WnR = 1), Some(false) for a
+    /// read data abort (WnR = 0), or None if no esr_context record is present.
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    fn esr_is_write(reserved: &[u8; 4096]) -> Option<bool> {
+        const ESR_MAGIC: u32 = 0x4553_5201;
+        let mut offset = 0usize;
+        while offset + 8 <= reserved.len() {
+            let magic = u32::from_ne_bytes(reserved[offset..offset + 4].try_into().ok()?);
+            let size = u32::from_ne_bytes(reserved[offset + 4..offset + 8].try_into().ok()?) as usize;
+            if magic == 0 && size == 0 {
+                break;
+            }
+            if magic == ESR_MAGIC && size >= 16 && offset + 16 <= reserved.len() {
+                let esr = u64::from_ne_bytes(reserved[offset + 8..offset + 16].try_into().ok()?);
+                // bit 6 of ESR_EL1 for Data Abort is WnR (Write not Read)
+                return Some((esr & (1 << 6)) != 0);
+            }
+            if size < 8 || offset + size > reserved.len() {
+                break;
+            }
+            offset += size;
+        }
+        None
+    }
 
     /// whether the host handled a fault at address, with the thread's
     /// context, doing the load or store itself where it let it through once.
@@ -628,36 +662,43 @@ mod os {
         let transfer = a64::decode(instruction, register)
             .filter(|t| t.address as usize & !(PAGE_SIZE - 1) == page && (t.address as usize + t.bytes - 1) & !(PAGE_SIZE - 1) == page);
         let at = transfer.map_or(address, |t| t.address as usize);
-        match super::fault(at, transfer.is_some()) {
+        let write = esr_is_write(&machine.reserved).unwrap_or_else(|| transfer.map_or(true, |t| t.load.is_none()));
+        match super::fault(at, write, transfer.is_some()) {
             super::Fault::Again => true,
             super::Fault::Not => false,
             super::Fault::Once { alias, .. } => {
                 let t = transfer.expect("a transfer to let through once");
-                // SAFETY: the host says alias holds the page open, and the
-                // transfer lies inside it
-                unsafe {
-                    let host = alias.add(t.address as usize & (PAGE_SIZE - 1));
-                    match t.load {
-                        Some(load) => {
-                            let value = match t.bytes {
-                                1 => host.read() as u64,
-                                2 => host.cast::<u16>().read_unaligned() as u64,
-                                4 => host.cast::<u32>().read_unaligned() as u64,
-                                _ => host.cast::<u64>().read_unaligned(),
-                            };
-                            if t.data != 31 {
-                                machine.regs[t.data] = a64::loaded(value, t.bytes, load);
+                if !alias.is_null() {
+                    // SAFETY: the host says alias holds the page open, and the
+                    // transfer lies inside it
+                    unsafe {
+                        let host = alias.add(t.address as usize & (PAGE_SIZE - 1));
+                        match t.load {
+                            Some(load) => {
+                                let value = match t.bytes {
+                                    1 => host.read() as u64,
+                                    2 => host.cast::<u16>().read_unaligned() as u64,
+                                    4 => host.cast::<u32>().read_unaligned() as u64,
+                                    _ => host.cast::<u64>().read_unaligned(),
+                                };
+                                if t.data != 31 {
+                                    machine.regs[t.data] = a64::loaded(value, t.bytes, load);
+                                }
+                            }
+                            None => {
+                                let value = if t.data == 31 { 0 } else { machine.regs[t.data] };
+                                match t.bytes {
+                                    1 => host.write(value as u8),
+                                    2 => host.cast::<u16>().write_unaligned(value as u16),
+                                    4 => host.cast::<u32>().write_unaligned(value as u32),
+                                    _ => host.cast::<u64>().write_unaligned(value),
+                                }
                             }
                         }
-                        None => {
-                            let value = if t.data == 31 { 0 } else { machine.regs[t.data] };
-                            match t.bytes {
-                                1 => host.write(value as u8),
-                                2 => host.cast::<u16>().write_unaligned(value as u16),
-                                4 => host.cast::<u32>().write_unaligned(value as u32),
-                                _ => host.cast::<u64>().write_unaligned(value),
-                            }
-                        }
+                    }
+                } else if let Some(load) = t.load {
+                    if t.data != 31 {
+                        machine.regs[t.data] = a64::loaded(0, t.bytes, load);
                     }
                 }
                 if let Some((base, value)) = t.writeback {
@@ -676,8 +717,15 @@ mod os {
     /// whether the host handled a fault at address, an access it can't let
     /// through once here.
     #[cfg(not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
-    unsafe fn handled(address: usize, _context: *mut libc::c_void) -> bool {
-        super::fault(address, false) == super::Fault::Again
+    unsafe fn handled(address: usize, context: *mut libc::c_void) -> bool {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let write = unsafe { ((*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_ERR as usize] & 2) != 0 };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let write = {
+            let _ = context;
+            true
+        };
+        super::fault(address, write, false) == super::Fault::Again
     }
 
 }
@@ -946,10 +994,18 @@ mod os {
     #[cfg(target_arch = "x86_64")]
     const TRAP_FLAG: u32 = 0x100;
 
+    struct SteppedPage {
+        page: usize,
+        protection: u32,
+        /// when discarding a write (alias == null), the bytes before the
+        /// stepped instruction ran, restored immediately after.
+        restore: Option<(usize, usize, [u8; super::WIDEST_ACCESS])>,
+    }
+
     std::thread_local! {
         /// the pages opened for the instruction being stepped through, with
         /// the protection each goes back to.
-        static STEPPING: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static STEPPING: std::cell::RefCell<Vec<SteppedPage>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     unsafe extern "system" fn on_exception(pointers: *mut EXCEPTION_POINTERS) -> i32 {
@@ -961,29 +1017,51 @@ mod os {
         if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        match super::fault(record.ExceptionInformation[1], super::ONCE) {
+        let fault_addr = record.ExceptionInformation[1];
+        let write = record.ExceptionInformation[0] != 0;
+        match super::fault(fault_addr, write, super::ONCE) {
             super::Fault::Again => EXCEPTION_CONTINUE_EXECUTION,
             super::Fault::Not => EXCEPTION_CONTINUE_SEARCH,
-            super::Fault::Once { page, .. } => step_through(page, context),
+            super::Fault::Once { page, alias } => step_through(page, fault_addr, alias.is_null(), context),
         }
     }
 
     /// opens a page for the one instruction that faulted on it, which the
     /// processor stops after.
     #[cfg(target_arch = "x86_64")]
-    fn step_through(page: usize, context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> i32 {
+    fn step_through(
+        page: usize,
+        fault_addr: usize,
+        discard: bool,
+        context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+    ) -> i32 {
         let mut old = 0;
         // SAFETY: a mapped page of a view, the host says
         if unsafe { VirtualProtect(page as *mut c_void, PAGE_SIZE, PAGE_READWRITE, &mut old) } == 0 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        STEPPING.with_borrow_mut(|stepping| stepping.push((page, old)));
+        let restore = if discard {
+            let start = if fault_addr >= page && fault_addr < page + PAGE_SIZE { fault_addr } else { page };
+            let len = super::WIDEST_ACCESS.min(page + PAGE_SIZE - start);
+            let mut saved = [0u8; super::WIDEST_ACCESS];
+            // SAFETY: page was just opened PAGE_READWRITE and [start, start + len) lies inside it
+            unsafe { std::ptr::copy_nonoverlapping(start as *const u8, saved.as_mut_ptr(), len) };
+            Some((start, len, saved))
+        } else {
+            None
+        };
+        STEPPING.with_borrow_mut(|stepping| stepping.push(SteppedPage { page, protection: old, restore }));
         context.EFlags |= TRAP_FLAG;
         EXCEPTION_CONTINUE_EXECUTION
     }
 
     #[cfg(not(target_arch = "x86_64"))]
-    fn step_through(_page: usize, _context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> i32 {
+    fn step_through(
+        _page: usize,
+        _fault_addr: usize,
+        _discard: bool,
+        _context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+    ) -> i32 {
         EXCEPTION_CONTINUE_SEARCH
     }
 
@@ -994,10 +1072,14 @@ mod os {
         if pages.is_empty() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        for (page, protection) in pages {
+        for entry in pages {
+            if let Some((start, len, saved)) = entry.restore {
+                // SAFETY: page is still PAGE_READWRITE until VirtualProtect below
+                unsafe { std::ptr::copy_nonoverlapping(saved.as_ptr(), start as *mut u8, len) };
+            }
             let mut old = 0;
             // SAFETY: the page step_through opened
-            unsafe { VirtualProtect(page as *mut c_void, PAGE_SIZE, protection, &mut old) };
+            unsafe { VirtualProtect(entry.page as *mut c_void, PAGE_SIZE, entry.protection, &mut old) };
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -1121,17 +1203,19 @@ mod tests {
 
     static FAULTED: AtomicUsize = AtomicUsize::new(0);
     static FAULTS: AtomicUsize = AtomicUsize::new(0);
+    static LAST_WRITE: AtomicUsize = AtomicUsize::new(2);
     static VIEW: std::sync::Mutex<Option<View>> = std::sync::Mutex::new(None);
     /// where the page the handler lets through once is open, 0 for none.
     static ALIAS: AtomicUsize = AtomicUsize::new(0);
 
     /// opens the page that faulted, as a host would after handling it, or
     /// lets the access through once where ALIAS says and it can.
-    fn open(address: usize, once: bool) -> Fault {
+    fn open(address: usize, write: bool, once: bool) -> Fault {
         let mut view = VIEW.lock().unwrap();
         let view = view.as_mut().unwrap();
         let Some(at) = view.offset(address) else { return Fault::Not };
         FAULTED.store(at, Ordering::SeqCst);
+        LAST_WRITE.store(write as usize, Ordering::SeqCst);
         FAULTS.fetch_add(1, Ordering::SeqCst);
         let alias = ALIAS.load(Ordering::SeqCst);
         if alias != 0 && once {
@@ -1159,6 +1243,7 @@ mod tests {
         // SAFETY: a mapped page, read-only until the handler opens it
         unsafe { std::ptr::write_volatile(base.add(0x0800_1010), 5) };
         assert_eq!(FAULTED.load(Ordering::SeqCst), 0x0800_1010);
+        assert_eq!(LAST_WRITE.load(Ordering::SeqCst), 1);
         // SAFETY: as above
         assert_eq!(unsafe { *shared.as_ptr().add(0x1010) }, 5);
 
@@ -1169,7 +1254,9 @@ mod tests {
             // SAFETY: a mapped page of no access, let through once each time
             unsafe {
                 std::ptr::write_volatile(base.add(0x0800_2008).cast::<u32>(), 0x1234_5678);
+                assert_eq!(LAST_WRITE.load(Ordering::SeqCst), 1);
                 assert_eq!(std::ptr::read_volatile(base.add(0x0800_2008).cast::<u32>()), 0x1234_5678);
+                assert_eq!(LAST_WRITE.load(Ordering::SeqCst), 0);
                 assert_eq!(shared.as_ptr().add(0x2008).cast::<u32>().read(), 0x1234_5678);
             }
             assert_eq!(FAULTS.load(Ordering::SeqCst), 2, "the page stayed closed between the two accesses");
