@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define RECOMP_ABI 9
+#define RECOMP_ABI 10
 
 /* how the code reaches guest memory, chosen when it is compiled: through
    views (0), or, with RECOMP_PAGE_TABLES defined, through a page table (1),
@@ -226,41 +226,37 @@ typedef struct Origins {
 #define READ_VIEW(c) ((c)->read_view)
 #define WRITE_VIEW(c) ((c)->write_view)
 
-/* an access is one load or store at the address's offset in a view, the
-   address taken as 32 bits so the offset stays inside it. one that runs
-   onto the next page is still one access, both pages being where they are
-   in the guest.
-
-   each is volatile, made once and in the guest's order. reads and writes
-   go through two views, at two host addresses for the same guest byte, so
-   the compiler can't see that a read is of what a write just wrote: a
-   loop it checks for overlap at run time, to vectorize it, would read
-   ahead of its own writes. */
+/* an access is one load or store at the address's offset in the unified
+   4 GiB view, the address taken as 32 bits so the offset stays inside it.
+   both reads and writes go through the same view pointer so the compiler
+   sees exact aliasing between loads and stores, enabling dead-store
+   elimination, redundant-load elimination, LDP/STP combining, and loop
+   vectorization without volatile barriers. */
 typedef uint16_t __attribute__((aligned(1), may_alias)) guest16;
 typedef uint32_t __attribute__((aligned(1), may_alias)) guest32;
 
 static ALWAYS_INLINE uint8_t load8(const uint8_t *at) {
-    return *(const volatile uint8_t *)at;
+    return *at;
 }
 
 static ALWAYS_INLINE uint16_t load16(const uint8_t *at) {
-    return *(const volatile guest16 *)at;
+    return *(const guest16 *)at;
 }
 
 static ALWAYS_INLINE uint32_t load32(const uint8_t *at) {
-    return *(const volatile guest32 *)at;
+    return *(const guest32 *)at;
 }
 
 static ALWAYS_INLINE void store8(uint8_t *at, uint8_t value) {
-    *(volatile uint8_t *)at = value;
+    *at = value;
 }
 
 static ALWAYS_INLINE void store16(uint8_t *at, uint16_t value) {
-    *(volatile guest16 *)at = value;
+    *(guest16 *)at = value;
 }
 
 static ALWAYS_INLINE void store32(uint8_t *at, uint32_t value) {
-    *(volatile guest32 *)at = value;
+    *(guest32 *)at = value;
 }
 
 #ifdef RECOMP_PAGE_TABLES
@@ -374,13 +370,13 @@ static ALWAYS_INLINE void mem_write32_in(uint8_t *view, uint32_t address, uint32
 #define mem_read8(c, address) mem_read8_in(READ_VIEW(c), (address))
 #define mem_read16(c, address) mem_read16_in(READ_VIEW(c), (address))
 #define mem_read32(c, address) mem_read32_in(READ_VIEW(c), (address))
-#define mem_write8(c, address, value) mem_write8_in(WRITE_VIEW(c), (address), (value))
-#define mem_write16(c, address, value) mem_write16_in(WRITE_VIEW(c), (address), (value))
-#define mem_write32(c, address, value) mem_write32_in(WRITE_VIEW(c), (address), (value))
+#define mem_write8(c, address, value) mem_write8_in(READ_VIEW(c), (address), (value))
+#define mem_write16(c, address, value) mem_write16_in(READ_VIEW(c), (address), (value))
+#define mem_write32(c, address, value) mem_write32_in(READ_VIEW(c), (address), (value))
 /* where the bytes from address are, for loads and stores of several words
    off one register. */
 #define mem_read_span(c, address, bytes) ((const uint8_t *)READ_VIEW(c) + (uint32_t)(address))
-#define mem_write_span(c, address, bytes) (WRITE_VIEW(c) + (uint32_t)(address))
+#define mem_write_span(c, address, bytes) (READ_VIEW(c) + (uint32_t)(address))
 
 /* a load or store at a register plus a constant, through a span taken for
    it and others off the same register, delta bytes in. the address is
@@ -600,6 +596,37 @@ static ALWAYS_INLINE double vfp_from_d(uint32_t low, uint32_t high) {
     return value;
 }
 
+/* synchronize AArch64 hardware FPCR.FZ (bit 24) with guest FPSCR.FZ so
+   floating-point arithmetic flushes subnormals in hardware with zero
+   per-instruction FP-to-GPR bit manipulation. */
+#if defined(__aarch64__)
+static ALWAYS_INLINE void recomp_sync_fpcr(uint32_t fpscr) {
+    uint64_t fpcr;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+    if (UNLIKELY(((uint32_t)fpcr ^ fpscr) & FPSCR_FZ)) {
+        fpcr = (fpcr & ~(uint64_t)FPSCR_FZ) | (uint64_t)(fpscr & FPSCR_FZ);
+        __asm__ __volatile__("msr fpcr, %0" :: "r"(fpcr));
+    }
+}
+
+static ALWAYS_INLINE uint32_t vfp_to_s_in(uint32_t fpscr, float value) {
+    (void)fpscr;
+    uint32_t bits;
+    memcpy(&bits, &value, 4);
+    return bits;
+}
+
+static ALWAYS_INLINE uint64_t vfp_to_d_in(uint32_t fpscr, double value) {
+    (void)fpscr;
+    uint64_t bits;
+    memcpy(&bits, &value, 8);
+    return bits;
+}
+#else
+static ALWAYS_INLINE void recomp_sync_fpcr(uint32_t fpscr) {
+    (void)fpscr;
+}
+
 /* a result's bits, a subnormal flushed to zero when the guest asked. a
    zero keeps its sign either way, so the exponent alone decides. */
 #if defined(__GNUC__) && !defined(__clang__)
@@ -642,6 +669,7 @@ static ALWAYS_INLINE uint64_t vfp_to_d_in(uint32_t fpscr, double value) {
     if ((fpscr & FPSCR_FZ) && !(bits & 0x7FF0000000000000ull)) bits &= 0x8000000000000000ull;
     return bits;
 }
+#endif
 #endif
 
 #define vfp_to_s(c, value) vfp_to_s_in(FPSCR(c), (value))
@@ -789,6 +817,9 @@ static ALWAYS_INLINE uintptr_t recomp_stack(void) {
 #define STACK_CHECK() \
     if (UNLIKELY(recomp_stack() < ctx->stack_limit)) { ctx->exit = EXIT_UNWIND; return RECOMP_STOPPED; }
 
+#define STACK_CHECK_AT(at) \
+    if (UNLIKELY(recomp_stack() < ctx->stack_limit)) { ctx->r[15] = (at); ctx->exit = EXIT_UNWIND; return RECOMP_STOPPED; }
+
 /* a generated function keeps the registers and flags it uses in locals,
    which the compiler can hold in host registers. SYNC_OUT puts them back in
    the context before anything else can look at it, and SYNC_IN takes them
@@ -823,6 +854,14 @@ static ALWAYS_INLINE uintptr_t recomp_stack(void) {
     SYNC_IN(); \
 } while (0)
 
+/* a direct call to a generated function passing target in a register,
+   avoiding a store/load round-trip through ctx->r[15]. */
+#define CALL_DIRECT(code, target, link) do { \
+    SYNC_OUT(); \
+    if (UNLIKELY((code)(ctx, (target)) != (link))) goto returned_elsewhere; \
+    SYNC_IN(); \
+} while (0)
+
 /* where a call that came back anywhere but its link goes: up to the host
    when it stopped, and on from where the guest is otherwise, through
    dispatch, the locals taken from the context again. */
@@ -835,6 +874,7 @@ static ALWAYS_INLINE uintptr_t recomp_stack(void) {
 
 /* a jump into other code, which returns where that code does. */
 #define TAIL_CALL(code) do { SYNC_OUT(); return (code)(ctx); } while (0)
+#define TAIL_CALL_DIRECT(code, target) do { SYNC_OUT(); return (code)(ctx, (target)); } while (0)
 
 /* runs whatever code the host has for r15. */
 static inline uint32_t recomp_call(Context *ctx) {
@@ -1019,6 +1059,9 @@ static ALWAYS_INLINE int recomp_held_at(Context *ctx, uint32_t address) {
    registers only went into locals, nothing has to be put back. */
 #define STALE_CHECK(flag) \
     if (UNLIKELY(flag)) { ctx->exit = EXIT_UNWIND; return RECOMP_STOPPED; }
+
+#define STALE_CHECK_AT(flag, at) \
+    if (UNLIKELY(flag)) { ctx->r[15] = (at); ctx->exit = EXIT_UNWIND; return RECOMP_STOPPED; }
 
 /* the C library's integer divisions, which natives.c runs on the host in
    place of the title's copies of them, see src/natives.rs. each first checks

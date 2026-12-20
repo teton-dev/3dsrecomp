@@ -27,6 +27,9 @@ pub(crate) struct Scope<'a> {
     /// the C function that runs each function, by entry with bit 0 set
     /// for Thumb.
     pub functions: &'a BTreeMap<u32, String>,
+    /// entries whose C function is a generated function with a `_d(ctx, target)`
+    /// direct-call entry point (i.e. not an override).
+    pub direct: &'a BTreeSet<u32>,
     /// what the names of the functions start with, which keeps modules apart.
     pub prefix: &'a str,
     /// whether the code moves, so that addresses are offsets from where the
@@ -57,6 +60,11 @@ impl Scope<'_> {
         self.functions.get(&(target | thumb as u32)).cloned()
     }
 
+    /// whether the function at target has a generated `_d(ctx, target)` direct entry.
+    fn is_direct(&self, target: u32, thumb: bool) -> bool {
+        self.direct.contains(&(target | thumb as u32))
+    }
+
     /// notes a load or store the instruction at makes at a register plus a
     /// constant, and gives the span covering it, when one does.
     fn access(&self, at: u32, base: u32, offset: i32, size: u32, write: bool) -> Option<hoist::Covered> {
@@ -82,12 +90,22 @@ macro_rules! emit {
 fn call(out: &mut String, scope: &Scope, link: u32, target: u32, thumb: bool) -> bool {
     let caller_thumb = link & 1 != 0;
     let lr = scope.link(link);
-    emit!(out, "    ctx->r[14] = {lr}; ctx->r[15] = {};", scope.at(target));
-    if thumb != caller_thumb {
-        emit!(out, "    ctx->thumb = {};", thumb as u8);
+    let at = scope.at(target);
+    if scope.is_direct(target, thumb) {
+        let callee = scope.function(target, thumb).expect("direct function has a name");
+        emit!(out, "    ctx->r[14] = {lr};");
+        if thumb != caller_thumb {
+            emit!(out, "    ctx->thumb = {};", thumb as u8);
+        }
+        emit!(out, "    CALL_DIRECT({callee}_d, {at}, {lr});");
+    } else {
+        emit!(out, "    ctx->r[14] = {lr}; ctx->r[15] = {at};");
+        if thumb != caller_thumb {
+            emit!(out, "    ctx->thumb = {};", thumb as u8);
+        }
+        let callee = scope.function(target, thumb).unwrap_or_else(|| "recomp_call".to_owned());
+        emit!(out, "    CALL_RETURNING({callee}, {lr});");
     }
-    let callee = scope.function(target, thumb).unwrap_or_else(|| "recomp_call".to_owned());
-    emit!(out, "    CALL_RETURNING({callee}, {lr});");
     true
 }
 
@@ -126,6 +144,9 @@ fn words(out: &mut String, load: bool, words: &[String]) {
 fn jump(out: &mut String, scope: &Scope, target: u32, thumb: bool) -> bool {
     if scope.labels.contains(&target) {
         emit!(out, "    goto L_{target:08X};");
+    } else if scope.is_direct(target, thumb) {
+        let name = scope.function(target, thumb).expect("direct function has a name");
+        emit!(out, "    TAIL_CALL_DIRECT({name}_d, {});", scope.at(target));
     } else if let Some(name) = scope.function(target, thumb) {
         // a tail call
         emit!(out, "    ctx->r[15] = {}; TAIL_CALL({name});", scope.at(target));
@@ -241,11 +262,13 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
             .collect();
         functions.retain(|entry, _| !containers.contains_key(entry));
 
+        let mut direct: BTreeSet<u32> = names.keys().copied().collect();
         // calls go to the functions written by hand, which reach the
         // generated ones through a function that enters them where they
         // replace them
         let replaced: Vec<&Override> = overrides.iter().filter(|o| o.module.as_deref() == unit.module).collect();
         for &item in &replaced {
+            direct.remove(&item.address);
             let Some(original) = names.insert(item.address, item.name.clone()) else { continue };
             let address = item.address & !1;
             let at = if unit.module.is_some() { format!("{prefix}base + 0x{address:X}u") } else { format!("0x{address:08X}u") };
@@ -267,7 +290,9 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
             emit!(prototypes, "uint32_t {}(Context *ctx);", item.name);
         }
         for (&entry, function) in &functions {
-            emit!(prototypes, "uint32_t {}(Context *ctx);", name(&prefix, entry, function.mode == Mode::Thumb));
+            let base = name(&prefix, entry, function.mode == Mode::Thumb);
+            emit!(prototypes, "uint32_t {base}(Context *ctx);");
+            emit!(prototypes, "RECOMP_HIDDEN uint32_t {base}_d(Context *ctx, uint32_t target);");
         }
         files.push((header.clone(), prototypes));
 
@@ -293,6 +318,7 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
             let scope = Scope {
                 labels: &function.labels,
                 functions: &names,
+                direct: &direct,
                 prefix: &prefix,
                 relative,
                 interpreted: &interpreted,
@@ -300,26 +326,59 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
                 plan: None,
             };
             let (mut body, mut pieces) = (String::new(), Vec::new());
-            write_body(&mut body, unit.program, &scope, entry, function, number, Some(&mut pieces));
+            write_body(&mut body, unit.program, &scope, entry, function, number, None, Some(&mut pieces));
             let mut resumable = (*function).clone();
+            let mut checked = BTreeSet::new();
+            checked.insert(entry);
+            for &label in &function.labels {
+                if names.contains_key(&key(label, function.mode)) {
+                    checked.insert(label);
+                }
+            }
             for address in interpreted.take() {
                 let at = function.instructions.iter().position(|&a| a == address);
                 if let Some(&next) = at.and_then(|i| function.instructions.get(i + 1)) {
                     resumable.labels.insert(next);
+                    checked.insert(next);
                 }
             }
             let lowered: Vec<(u32, &str)> = pieces.iter().map(|(at, range)| (*at, &body[range.clone()])).collect();
+            for (idx, &(at, text)) in lowered.iter().enumerate() {
+                if text.contains("SVC(") || text.contains("SVC_TICK(") || text.contains("SVC_WAIT(") || text.contains("SVC_RELEASE(") {
+                    if let Some(&(next, _)) = lowered.get(idx + 1) {
+                        checked.insert(next);
+                    }
+                }
+                if text.contains("goto dispatch;") || text.contains("JUMP_TO(") {
+                    // an indirect jump / switch table inside this function may
+                    // branch backwards to any label in the function
+                    checked.extend(resumable.labels.iter().copied());
+                }
+                let mut rest = text;
+                while let Some(pos) = rest.find("goto L_") {
+                    let hex = &rest[pos + 7..];
+                    if hex.len() >= 8 {
+                        if let Ok(target) = u32::from_str_radix(&hex[..8], 16) {
+                            if target <= at {
+                                checked.insert(target);
+                            }
+                        }
+                    }
+                    rest = &rest[pos + 7..];
+                }
+            }
             let plan = hoist::plan(&resumable.labels, &lowered, &accesses.take());
             let scope = Scope {
                 labels: &resumable.labels,
                 functions: &names,
+                direct: &direct,
                 prefix: &prefix,
                 relative,
                 interpreted: &interpreted,
                 accesses: &accesses,
                 plan: Some(&plan),
             };
-            write_function(&mut source, unit.program, &scope, entry, &resumable, number);
+            write_function(&mut source, unit.program, &scope, entry, &resumable, number, &checked);
             resumed.insert(entry, resumable.labels);
             size += function.instructions.len();
             if size >= FILE_SIZE {
@@ -503,20 +562,30 @@ fn pieces(spans: impl Iterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
 }
 
 /// a function, the number-th of its unit.
-fn write_function(out: &mut String, program: &Program, scope: &Scope, entry: u32, function: &Function, number: usize) {
+fn write_function(
+    out: &mut String,
+    program: &Program,
+    scope: &Scope,
+    entry: u32,
+    function: &Function,
+    number: usize,
+    checked: &BTreeSet<u32>,
+) {
     let thumb = function.mode == Mode::Thumb;
-    emit!(out, "uint32_t {}(Context *ctx) {{", name(scope.prefix, entry, thumb));
-    emit!(out, "    STACK_CHECK();");
+    let base = name(scope.prefix, entry, thumb);
+    emit!(out, "RECOMP_HIDDEN uint32_t {base}_d(Context *ctx, uint32_t target) {{");
+    emit!(out, "    STACK_CHECK_AT(target);");
     let mut body = String::new();
-    write_body(&mut body, program, scope, entry, function, number, None);
+    write_body(&mut body, program, scope, entry, function, number, Some(checked), None);
     out.push_str(&locals::keep(&body));
     emit!(out, "}}");
     out.push_str(locals::RESET);
-    out.push('\n');
+    emit!(out, "uint32_t {base}(Context *ctx) {{ return {base}_d(ctx, ctx->r[15]); }}\n");
 }
 
 /// what a function does, between its braces, noting where each
 /// instruction's C is in it when pieces is given.
+#[allow(clippy::too_many_arguments)]
 fn write_body(
     out: &mut String,
     program: &Program,
@@ -524,6 +593,7 @@ fn write_body(
     entry: u32,
     function: &Function,
     number: usize,
+    checked: Option<&BTreeSet<u32>>,
     mut pieces: Option<&mut Vec<(u32, std::ops::Range<usize>)>>,
 ) {
     let thumb = function.mode == Mode::Thumb;
@@ -531,7 +601,7 @@ fn write_body(
     if scope.relative {
         emit!(out, "    const uint32_t module_base = {}base;", scope.prefix);
     }
-    emit!(out, "    uint32_t target = ctx->r[15], resume = 0;");
+    emit!(out, "    uint32_t resume = 0;");
     // a function is only ever entered in its own state, callers and the
     // host's lookups see to that, so the entry needs no look at thumb
     // its start comes from memory, where the host puts an address nothing
@@ -541,7 +611,7 @@ fn write_body(
     let prefix = scope.prefix;
     let start = if scope.relative { format!("(module_base + {prefix}recomp_starts[{number}])") } else { format!("{prefix}recomp_starts[{number}]") };
     emit!(out, "    if (LIKELY(target == {start})) goto L_{entry:08X};");
-    emit!(out, "    STALE_CHECK({prefix}recomp_stale[{number}])");
+    emit!(out, "    STALE_CHECK_AT({prefix}recomp_stale[{number}], target)");
     emit!(out, "dispatch:");
     let offset = if scope.relative { "target - module_base" } else { "target" };
     emit!(out, "    if ({state}) switch ({offset}) {{");
@@ -560,7 +630,11 @@ fn write_body(
         if function.labels.contains(&address) {
             let run = instructions[i + 1..].iter().take_while(|a| !function.labels.contains(a)).count() + 1;
             emit!(out, "L_{address:08X}:");
-            emit!(out, "    BLOCK({}, {run});", scope.at(address));
+            if checked.is_none_or(|set| set.contains(&address)) {
+                emit!(out, "    BLOCK({}, {run});", scope.at(address));
+            } else {
+                emit!(out, "    BUDGET_LEFT -= {run};");
+            }
         }
         let start = out.len();
         let (continues, size) = if thumb {
@@ -711,11 +785,12 @@ mod tests {
         // bl BASE + 8, bx lr, bx lr
         let files = generated(&[]);
         let code = &files["code000.c"];
-        assert!(code.contains("uint32_t f_00100000(Context *ctx) {\n    STACK_CHECK();"));
-        assert!(code.contains("CALL_RETURNING(f_00100008, 0x00100004u);"));
+        assert!(code.contains("RECOMP_HIDDEN uint32_t f_00100000_d(Context *ctx, uint32_t target) {\n    STACK_CHECK_AT(target);"));
+        assert!(code.contains("CALL_DIRECT(f_00100008_d, 0x00100008u, 0x00100004u);"));
         assert!(code.contains("    TAIL_CALL(recomp_call);\n    RETURNED_ELSEWHERE();"));
         assert!(!code.contains("RETURNED("));
         assert!(files["functions.h"].contains("uint32_t f_00100008(Context *ctx);"));
+        assert!(files["functions.h"].contains("RECOMP_HIDDEN uint32_t f_00100008_d(Context *ctx, uint32_t target);"));
 
         // Thumb: bl BASE + 6 (two halves), bx lr, bx lr
         let program = Program {
@@ -726,7 +801,7 @@ mod tests {
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
         let thumb: BTreeMap<String, String> = generate(&units, &[]).into_iter().collect();
-        assert!(thumb["code000.c"].contains("CALL_RETURNING(t_00100006, (0x00100004u | 1));"), "{}", thumb["code000.c"]);
+        assert!(thumb["code000.c"].contains("CALL_DIRECT(t_00100006_d, 0x00100006u, (0x00100004u | 1));"), "{}", thumb["code000.c"]);
         compiles("calls", &files, &["code000.c"]);
         compiles("thumb-calls", &thumb, &["code000.c"]);
     }
@@ -907,9 +982,8 @@ mod tests {
         const LENGTH: usize = 624;
         const MULTIPLIER: u32 = 0x6C07_8965;
         let shared = Shared::new(0x1000).expect("memory for the guest");
-        let (mut reads, mut writes) = (View::new().expect("a view"), View::new().expect("a view"));
-        reads.map(STATE as usize, &shared, 0, 0x1000, Access::Read).expect("the state to read");
-        writes.map(STATE as usize, &shared, 0, 0x1000, Access::ReadWrite).expect("the state to write");
+        let mut view = View::new().expect("a view");
+        view.map(STATE as usize, &shared, 0, 0x1000, Access::ReadWrite).expect("the state");
         let seed = 0x208A_ED6Au32;
         // SAFETY: the start of the memory just made
         unsafe { shared.as_ptr().cast::<u32>().write_unaligned(seed) };
@@ -931,8 +1005,8 @@ mod tests {
             depth: 0,
             exclusive_address: 0,
             tls: 0,
-            read_view: reads.base(),
-            write_view: writes.base(),
+            read_view: view.base(),
+            write_view: view.base(),
             vfp: vfp.as_mut_ptr(),
             fpscr: &mut fpscr,
             host: &HOST,
@@ -1368,8 +1442,8 @@ mod tests {
         // bl BASE + 8, bx lr, then the callee, bx lr
         let files = generated(&[]);
         let code = &files["code000.c"];
-        assert!(code.contains("if (LIKELY(target == recomp_starts[0])) goto L_00100000;\n    STALE_CHECK(recomp_stale[0])"));
-        assert!(code.contains("STALE_CHECK(recomp_stale[1])"));
+        assert!(code.contains("if (LIKELY(target == recomp_starts[0])) goto L_00100000;\n    STALE_CHECK_AT(recomp_stale[0], target)"));
+        assert!(code.contains("STALE_CHECK_AT(recomp_stale[1], target)"));
         assert!(files["entries.c"].contains("uint32_t recomp_starts[2] = {0x00100000u, 0x00100008u};"));
         let tables = &files["entries.c"];
         let mut caller = recomp_abi::CodeHash::default();
@@ -1409,7 +1483,7 @@ mod tests {
         let files: BTreeMap<String, String> = generate(&units, &[]).into_iter().collect();
         let code = &files["code000.c"];
         assert!(code.contains("#include \"m001_functions.h\"") && code.contains("#include \"m002_functions.h\""));
-        assert!(code.contains("STALE_CHECK(m002_recomp_stale[1])"));
+        assert!(code.contains("STALE_CHECK_AT(m002_recomp_stale[1], target)"));
         assert!(code.contains("if (LIKELY(target == (module_base + m002_recomp_starts[1])))"));
         assert!(files["entries.c"].contains("{2, 2, m002_origin_pieces, m002_origin_functions, m002_origin_runs, m002_origin_owners, m002_recomp_stale, m002_recomp_starts},"));
 
@@ -1472,9 +1546,9 @@ RECOMP_OVERRIDE(0x00100008) {
         assert!(header.contains("static inline uint32_t original_0x00100008(Context *ctx) {"));
         assert!(header.contains("return f_00100008(ctx);"));
 
-        // without overrides nothing changes
+        // without overrides direct calls pass target directly
         let plain = generated(&[]);
-        assert!(plain["code000.c"].contains("CALL_RETURNING(f_00100008, 0x00100004u);"));
+        assert!(plain["code000.c"].contains("CALL_DIRECT(f_00100008_d, 0x00100008u, 0x00100004u);"));
         assert!(!plain.contains_key("overrides.h"));
     }
 }
