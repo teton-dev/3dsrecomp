@@ -349,7 +349,7 @@ fn scan(line: &str, used: &mut Set, blocks: &mut Blocks) -> Line {
         }
         let guarded = blocks.guarded();
         match &rest[..word] {
-            b"CALL" | b"CALL_RETURNING" | b"CALL_DIRECT" | b"INTERPRET" | b"SVC" | b"SVC_TICK" | b"SVC_WAIT" | b"SVC_RELEASE" => {
+            b"CALL" | b"CALL_RETURNING" | b"CALL_DIRECT" | b"INTERPRET" | b"SVC" | b"SVC_TICK" | b"SVC_WAIT" | b"SVC_RELEASE" | b"SET_FPSCR" => {
                 events.push((Event::Sync, guarded))
             }
             b"RETURN" | b"RETURN_TO" | b"RETURN_TO_A" | b"RETURN_TO_T" | b"TAIL_CALL" | b"TAIL_CALL_DIRECT" => events.push((Event::Leave, guarded)),
@@ -503,6 +503,8 @@ pub fn keep(body: &str) -> String {
             let mut sync_live: Option<Set> = None;
             let (mut reads, mut kills): (Set, Set) = (0, 0);
             for (event, guarded) in line.events.iter().rev() {
+                // what a macro is given, read before it syncs or leaves
+                let given = reads;
                 if !matches!(event, Event::Read(_) | Event::Write(..)) {
                     live = (live & !kills) | reads;
                     (reads, kills) = (0, 0);
@@ -519,11 +521,18 @@ pub fn keep(body: &str) -> String {
                         let synced = stores[i].unwrap_or(0);
                         let needed = if *guarded { live | synced } else { live };
                         *sync_live.get_or_insert(0) |= needed;
-                        live = if *guarded { live | synced } else { synced };
+                        live = if *guarded { live | synced } else { synced } | given;
                     }
-                    Event::Leave | Event::Dispatch => {
+                    Event::Leave => {
                         let synced = stores[i].unwrap_or(0);
-                        live = if *guarded { live | synced } else { synced };
+                        live = if *guarded { live | synced } else { synced } | given;
+                    }
+                    // nothing takes the locals again at dispatch, so the
+                    // labels it goes on to read them as they are
+                    Event::Dispatch => {
+                        let there = labels.get("dispatch").map_or(all, |&target| local_live_in[target]);
+                        let needed = stores[i].unwrap_or(0) | there;
+                        live = if *guarded { live | needed } else { needed } | given;
                     }
                     Event::Goto(label) => {
                         let there = labels.get(label.as_str()).map_or(all, |&target| local_live_in[target]);
@@ -747,6 +756,31 @@ mod tests {
         let guarded = keep("    if (C_EQ) goto dispatch;\n");
         assert!(guarded.contains("if ((flag_z_)) { SYNC_OUT(); goto dispatch; }"));
         assert_eq!(sync_before(&kept, "goto dispatch"), "#define SYNC_OUT() do { ctx->r[3] = reg3_; } while (0)");
+    }
+
+    /// a call and then a jump table: the call takes again what the table's
+    /// labels read, which nothing takes at dispatch, and leaves out what
+    /// they write first.
+    #[test]
+    fn a_call_takes_again_what_a_jump_table_reads() {
+        let body = "    uint32_t target = ctx->r[15];\ndispatch:\n    switch (target) {\n    case 0x00100010u: goto L_00100010;\n    }\n    ctx->r[15] = target;\n    TAIL_CALL(recomp_call);\n    CALL(f_00200000);\n    JUMP_TO(ctx->r[2]);\nL_00100010:\n    ctx->r[3] = ctx->r[0];\n    RETURN();\n";
+        let kept = keep(body);
+        let at_call = kept.find("    CALL(f_00200000)").unwrap();
+        let sync = &kept[kept[..at_call].rfind("#define SYNC_IN() ").unwrap()..at_call];
+        assert!(sync.contains("reg0_ = ctx->r[0]; reg2_ = ctx->r[2];"), "{sync}");
+        assert!(!sync.contains("reg3_"), "{sync}");
+    }
+
+    /// what a return, a jump or a write of fpscr is given counts as read
+    /// after the call before it.
+    #[test]
+    fn a_call_takes_again_what_the_next_way_out_is_given() {
+        for next in ["RETURN_TO_A(ctx->r[14]);", "if (C_EQ) JUMP_TO(ctx->r[14]);", "SET_FPSCR(ctx->r[14]);"] {
+            let kept = keep(&format!("    CALL(f_00200000);\n    {next}\n"));
+            let at_call = kept.find("    CALL(f_00200000)").unwrap();
+            let sync = &kept[kept[..at_call].rfind("#define SYNC_IN() ").unwrap()..at_call];
+            assert!(sync.contains("reg14_ = ctx->r[14];"), "{next}: {sync}");
+        }
     }
 
     #[test]
