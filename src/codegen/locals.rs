@@ -491,6 +491,21 @@ pub fn keep(body: &str) -> String {
     let exits: Vec<Option<Set>> =
         (0..lines.len()).map(|i| budgets[i].map(|behind| behind & live_at_budget[i] & !(1 << 15))).collect();
 
+    // the blocks share a way out for each exit set, the most common ones,
+    // and the rest share one that stores what any of them needs
+    let mut counts: BTreeMap<Set, usize> = BTreeMap::new();
+    for set in exits.iter().flatten() {
+        *counts.entry(*set).or_default() += 1;
+    }
+    let mut common: Vec<(Set, usize)> = counts.into_iter().collect();
+    common.sort_by_key(|&(set, count)| (std::cmp::Reverse(count), set));
+    let mut ways: Vec<Set> = common.iter().take(EXITS).map(|&(set, _)| set).collect();
+    let rest = common.iter().skip(EXITS).fold(0, |all, &(set, _)| all | set);
+    if common.len() > EXITS {
+        ways.push(rest);
+    }
+    let way = |set: Set| ways.iter().position(|way| *way == set).unwrap_or(ways.len() - 1);
+
     // which C local variables are actually read after each Event::Sync (either
     // by code directly or by a subsequent SYNC_OUT / budget exit), so SYNC_IN
     // reloads only what this function still needs before its next sync.
@@ -538,9 +553,9 @@ pub fn keep(body: &str) -> String {
                         let there = labels.get(label.as_str()).map_or(all, |&target| local_live_in[target]);
                         live = if *guarded { live | there } else { there };
                     }
-                    Event::Budget => {
-                        live |= exits[i].unwrap_or(0);
-                    }
+                    // what the way out it shares stores, which can be more
+                    // than this block needs
+                    Event::Budget => live |= exits[i].map_or(0, |set| ways[way(set)]),
                 }
             }
             live_after_sync[i] = sync_live;
@@ -580,21 +595,6 @@ pub fn keep(body: &str) -> String {
         writeln!(prologue, "#endif").unwrap();
     }
     prologue.push_str(&sync_in(all, budget));
-
-    // the blocks share a way out for each exit set, the most common ones,
-    // and the rest share one that stores what any of them needs
-    let mut counts: BTreeMap<Set, usize> = BTreeMap::new();
-    for set in exits.iter().flatten() {
-        *counts.entry(*set).or_default() += 1;
-    }
-    let mut common: Vec<(Set, usize)> = counts.into_iter().collect();
-    common.sort_by_key(|&(set, count)| (std::cmp::Reverse(count), set));
-    let mut ways: Vec<Set> = common.iter().take(EXITS).map(|&(set, _)| set).collect();
-    let rest = common.iter().skip(EXITS).fold(0, |all, &(set, _)| all | set);
-    if common.len() > EXITS {
-        ways.push(rest);
-    }
-    let way = |set: Set| ways.iter().position(|way| *way == set).unwrap_or(ways.len() - 1);
 
     let mut out = prologue;
     let mut defined = 0;
@@ -761,6 +761,38 @@ mod tests {
     /// a call and then a jump table: the call takes again what the table's
     /// labels read, which nothing takes at dispatch, and leaves out what
     /// they write first.
+    /// a block that shares the last way out stores what other blocks need
+    /// there, which a call or a short vector may have changed.
+    #[test]
+    fn a_call_takes_again_what_a_shared_way_out_stores() {
+        // blocks each behind on a register of their own, more of them than
+        // there are ways out, and a call that goes on to the last of them
+        let blocks = EXITS + 4;
+        let mut body = String::new();
+        for i in 0..blocks {
+            let at = 0x0010_0000 + 8 * i;
+            body += &format!("L_{at:08X}:\n    ctx->vfp[{i}] = ctx->r[0];\n    goto L_{:08X};\n", at + 4);
+        }
+        let last = 0x0010_0004 + 8 * (blocks - 1);
+        body += &format!("L_00180000:\n    CALL_RETURNING(f_00200000, 0x00180004u);\n    goto L_{last:08X};\n");
+        for i in 0..blocks {
+            let at = 0x0010_0004 + 8 * i;
+            body += &format!("L_{at:08X}:\n    BLOCK(0x{at:08X}u, 1);\n    ctx->r[1] = ctx->vfp[{i}];\n    ctx->r[15] = ctx->r[14] & ~3u; RETURN();\n");
+        }
+        body += "    OUT_OF_BUDGET();\n";
+        let kept = keep(&body);
+        assert!(kept.contains(&format!("BLOCK_TO(0x{last:08X}u, 1, out_of_budget_{EXITS});")), "the last block shares its way out");
+        let stored = sync_before(&kept, &format!("OUT_OF_BUDGET_AT(out_of_budget_{EXITS});"));
+        let call = kept.find("CALL_RETURNING(f_00200000").expect("the call");
+        let define = kept[..call].rfind("#define SYNC_IN() ").expect("a SYNC_IN");
+        let taken = kept[define..].lines().next().unwrap();
+        let shared: Vec<usize> = (0..blocks).filter(|i| stored.contains(&format!("ctx->vfp[{i}] = "))).collect();
+        assert_eq!(shared.len(), blocks - EXITS);
+        for i in shared {
+            assert!(taken.contains(&format!("vfp{i}_ = ctx->vfp[{i}];")), "s{i} is stored but not taken again");
+        }
+    }
+
     #[test]
     fn a_call_takes_again_what_a_jump_table_reads() {
         let body = "    uint32_t target = ctx->r[15];\ndispatch:\n    switch (target) {\n    case 0x00100010u: goto L_00100010;\n    }\n    ctx->r[15] = target;\n    TAIL_CALL(recomp_call);\n    CALL(f_00200000);\n    JUMP_TO(ctx->r[2]);\nL_00100010:\n    ctx->r[3] = ctx->r[0];\n    RETURN();\n";
