@@ -352,19 +352,17 @@ fn need(text: &[u8], gcc: bool) -> u64 {
 }
 
 /// the length of the longest function in generated C. codegen's
-/// write_function starts each at the start of a line ending in
-/// "(Context *ctx) {" and ends it with a line holding only "}". none for C
-/// written another way, which counts by its size only.
-fn largest_function(text: &[u8]) -> usize {
+/// write_function starts each with an unindented line that takes the
+/// Context and ends in "{", and ends it with a line holding only "}". none
+/// for C written another way, which counts by its size only.
+pub(crate) fn largest_function(text: &[u8]) -> usize {
     let mut largest = 0;
     let mut start = None;
     let mut at = 0;
     for line in text.split(|&byte| byte == b'\n') {
         let content = line.strip_suffix(b"\r").unwrap_or(line);
         match start {
-            None if content.ends_with(b"(Context *ctx) {") && !content.first().is_some_and(u8::is_ascii_whitespace) => {
-                start = Some(at)
-            }
+            None if starts_function(content) => start = Some(at),
             Some(from) if content == b"}" => {
                 largest = largest.max(at + line.len() - from);
                 start = None;
@@ -374,6 +372,14 @@ fn largest_function(text: &[u8]) -> usize {
         at += line.len() + 1;
     }
     largest
+}
+
+/// whether codegen starts a function with line, whatever it takes besides
+/// the Context. one written on a single line ends in "}", and is too short
+/// to count.
+fn starts_function(line: &[u8]) -> bool {
+    const PARAMETER: &[u8] = b"(Context *ctx";
+    line.ends_with(b") {") && !line[0].is_ascii_whitespace() && line.windows(PARAMETER.len()).any(|part| part == PARAMETER)
 }
 
 /// a compiler started for a file, while it runs.
@@ -735,8 +741,8 @@ mod tests {
     /// brace, and C written another way counts by its size only.
     #[test]
     fn the_biggest_function_sets_a_files_estimate() {
-        let small = "uint32_t f_00100000(Context *ctx) {\n    return 0;\n}\n";
-        let big = "uint32_t t_00100010(Context *ctx) {\n    if (x) {\n        y();\n    }\n    return 1;\n}\n";
+        let small = "static inline uint32_t original_0x00100000(Context *ctx) {\n    return 0;\n}\n";
+        let big = "RECOMP_HIDDEN uint32_t t_00100010_d(Context *ctx, uint32_t target) {\n    if (x) {\n        y();\n    }\n    return 1;\n}\n";
         let text = format!("#include \"recomp.h\"\n\n{small}\n{big}");
         // up to its closing brace, without the line's end
         assert_eq!(largest_function(text.as_bytes()), big.len() - 1);

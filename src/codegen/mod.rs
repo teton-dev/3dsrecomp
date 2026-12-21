@@ -696,6 +696,16 @@ mod tests {
         files(&[0xEB00_0000, 0xE12F_FF1E, 0xE12F_FF1E], overrides)
     }
 
+    /// the compiler's memory estimate finds the functions written here.
+    #[test]
+    fn a_functions_length_counts_in_its_files_estimate() {
+        let files = files(&[0xE92D_4030, 0xED2D_8B02, 0xECBD_8B02, 0xE8BD_8030], &[]);
+        let code = &files["code000.c"];
+        let start = code.find("RECOMP_HIDDEN uint32_t f_00100000_d(").unwrap();
+        let length = code[start..].find("\n}\n").unwrap() + "\n}".len();
+        assert_eq!(crate::compile::largest_function(code.as_bytes()), length);
+    }
+
     #[test]
     fn multiple_transfers_share_one_pointer_for_all_their_words() {
         // push {r4, r5, lr}, vpush {d8}, vpop {d8}, pop {r4, r5, pc}
