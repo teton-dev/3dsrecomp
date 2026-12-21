@@ -7,6 +7,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
 use std::path::PathBuf;
 
+pub mod fpcr;
 pub mod view;
 
 /// recomp.h, which the generated code includes.
@@ -16,16 +17,16 @@ pub const HEADER: &str = include_str!("../recomp.h");
 pub const ABI: u32 = 10;
 
 /// the oldest version code can be made for and still run: version 10 uses
-/// a single unified memory view without volatile accesses and direct-call
-/// entry points.
+/// a single unified memory view, for reads and writes, and direct-call entry
+/// points.
 pub const OLDEST_ABI: u32 = 10;
 
 /// the code generator's version, raised when the code it makes runs much
 /// better or does more than before, which checking itself against memory did
 /// at 2, doing that much faster at 3, running svcs without leaving the code
 /// at 4, dividing on the host at 5, answering the clock and a mutex itself
-/// at 6, and unified non-volatile views, liveness-trimmed syncs, direct
-/// calls, backedge budget checks, and AArch64 hardware FPCR.FZ at 7.
+/// at 6, and a unified view, trimmed syncs, direct calls, budget checks
+/// where loops go back, and flushing on the processor on AArch64 at 7.
 pub const GENERATION: u32 = 7;
 
 /// why the code gave control back.

@@ -5,13 +5,14 @@ depends on a particular emulator. It runs against a small interface, declared
 in [`recomp.h`](../abi/recomp.h). Any program that implements that
 interface can run the code. This document calls that program the host.
 
-This page describes version 9 of the interface. Version 8 reached memory
+This page describes version 10 of the interface. Version 8 reached memory
 through two page tables, `read_pages` and `write_pages`, and sent every
 access they didn't reach to `read8` to `write32` callbacks in `Host`, where
-version 9 code reaches it through two views, see [Memory](#memory), unless
+version 9 code reaches it through two views, one for reads and one for
+writes, and version 10 code through one, see [Memory](#memory), unless
 it was compiled with page tables, which work as version 8's did, see
-[Page tables](#page-tables). Code made for 8 or before doesn't run on a host
-written for 9. Version 7 had no fields
+[Page tables](#page-tables). Code made for 9 or before doesn't run on a host
+written for 10. Version 7 had no fields
 after `ticks`: its code asked the host for every WaitSynchronizationN and
 ReleaseMutex, where version 8 code can take and let go of a mutex the host
 lends it, see [A mutex lent](#a-mutex-lent), and its ticks left no
@@ -229,7 +230,7 @@ context. The context does not need to live between two runs.
 | `svc` | The svc number, when `exit` is `EXIT_SVC`. |
 | `depth` | Where code made before version 6 counted how many guest calls deep the C stack is. A host that runs such code sets it to 0 before each call. |
 | `tls` | The read-only thread ID register, which `mrc p15, 0, rX, c13, c0, 3` reads. On the 3DS it holds the thread's TLS address. |
-| `read_view`, `write_view` | The views. See [Memory](#memory). |
+| `read_view`, `write_view` | The view, the same in both. See [Memory](#memory). |
 | `vfp` | 32 words, `s0` to `s31`. `dN` is `s2N` (low word) followed by `s2N+1`. |
 | `fpscr` | A pointer to FPSCR. |
 | `host` | The host's callbacks. |
@@ -248,24 +249,28 @@ budget in locals while it runs, and puts them back in the context wherever
 something else can look at them: when it returns, and before it calls
 `lookup`, `interpret`, `svc` or another function. After `interpret` and `svc`
 it takes them all back, so whatever the host changed there is what the code
-goes on with. While the host handles a fault they are not current, only
+goes on with. On AArch64 the processor flushes subnormals for the code: the
+FZ bit of its FPCR has to follow `fpscr`'s while the code runs, which the host
+sees to before it calls the code and after `interpret`, and the code when the
+guest writes `fpscr`. `recomp_abi::fpcr` does the host's part, and turns it
+off for the host's own code. While the host handles a fault they are not current, only
 `host`, `user` and the views are. `r[15]` is set when the
 code returns and before it calls `lookup` or `svc`. The `interpret` callback
 receives the address it needs as an argument.
 
 ## Memory
 
-`read_view` and `write_view` each point at where guest address 0 is in a
-stretch of the host's address space of 4 GiB and one 4 KiB page more, the
-guest's whole address space with each address at its own offset, one
-stretch for reads and one for writes. Each access is a load or store at the
+`read_view` points at where guest address 0 is in a stretch of the host's
+address space of 4 GiB and one 4 KiB page more, the guest's whole address
+space with each address at its own offset. Reads and writes both go through
+it. Each access is a load or store at the
 view plus the 32-bit address, in guest (little-endian) order. An access at
 the very top runs into the extra page rather than wrapping around.
 
-Each access is volatile, made once and in the guest's order. A guest byte
-has a host address in each view, so the compiler can't tell that a read is
-of what a write before it wrote: a loop it vectorized after checking at run
-time that the two don't overlap read ahead of its own writes.
+Each access is volatile, made once, alone and in the guest's order. The
+host can make or drop one plain load or store where it faults, not a pair or
+a vector, and a read after a write that was dropped has to read what is
+there, not the value the compiler saw stored.
 
 The host maps each page of a view from the memory the guest's page holds, or
 leaves it unmapped, and lets accesses read it, read and write it, or neither.
@@ -283,13 +288,13 @@ so the host checks the page after the one faulting too.
 Where the system allows it, the host can instead let one access through a
 page it keeps closed (`Fault::Once`), for an access beside what it watches
 there: on x86-64 Windows the page opens for that one instruction, and on
-AArch64 Linux and Android the handler does the load or store itself. The
+AArch64 Linux and Android the handler does the load or store itself, of a
+general or a vector register. With no `alias` a write is dropped. The
 handler is told whether it may, and must then sync whatever the widest access
 (`WIDEST_ACCESS`, 16 bytes) from the fault address could reach.
 
-The two views are separate so that one page can be read directly and still
-fault on writes. Keep a page closed in any view where the host has to see
-the access:
+Keep a page closed, or open for reads alone, where the host has to see the
+access:
 
 - I/O;
 - memory the host watches for changes, such as textures or command lists;

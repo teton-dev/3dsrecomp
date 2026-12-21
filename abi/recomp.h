@@ -226,37 +226,37 @@ typedef struct Origins {
 #define READ_VIEW(c) ((c)->read_view)
 #define WRITE_VIEW(c) ((c)->write_view)
 
-/* an access is one load or store at the address's offset in the unified
-   4 GiB view, the address taken as 32 bits so the offset stays inside it.
-   both reads and writes go through the same view pointer so the compiler
-   sees exact aliasing between loads and stores, enabling dead-store
-   elimination, redundant-load elimination, LDP/STP combining, and loop
-   vectorization without volatile barriers. */
+/* an access is at the address's offset in the unified 4 GiB view, the
+   address taken as 32 bits so the offset stays inside it. each is
+   volatile, made once, alone and in the guest's order: the fault handler
+   makes or drops one plain load or store, not a pair or a vector, and a
+   read after a write that was dropped has to read what is there, not the
+   value the compiler saw stored. */
 typedef uint16_t __attribute__((aligned(1), may_alias)) guest16;
 typedef uint32_t __attribute__((aligned(1), may_alias)) guest32;
 
 static ALWAYS_INLINE uint8_t load8(const uint8_t *at) {
-    return *at;
+    return *(const volatile uint8_t *)at;
 }
 
 static ALWAYS_INLINE uint16_t load16(const uint8_t *at) {
-    return *(const guest16 *)at;
+    return *(const volatile guest16 *)at;
 }
 
 static ALWAYS_INLINE uint32_t load32(const uint8_t *at) {
-    return *(const guest32 *)at;
+    return *(const volatile guest32 *)at;
 }
 
 static ALWAYS_INLINE void store8(uint8_t *at, uint8_t value) {
-    *at = value;
+    *(volatile uint8_t *)at = value;
 }
 
 static ALWAYS_INLINE void store16(uint8_t *at, uint16_t value) {
-    *(guest16 *)at = value;
+    *(volatile guest16 *)at = value;
 }
 
 static ALWAYS_INLINE void store32(uint8_t *at, uint32_t value) {
-    *(guest32 *)at = value;
+    *(volatile guest32 *)at = value;
 }
 
 #ifdef RECOMP_PAGE_TABLES
@@ -596,16 +596,19 @@ static ALWAYS_INLINE double vfp_from_d(uint32_t low, uint32_t high) {
     return value;
 }
 
-/* synchronize AArch64 hardware FPCR.FZ (bit 24) with guest FPSCR.FZ so
-   floating-point arithmetic flushes subnormals in hardware with zero
-   per-instruction FP-to-GPR bit manipulation. */
+/* on AArch64 the processor flushes subnormals for the guest, the FZ bit of
+   its FPCR following fpscr's while guest code runs. the host sets it when
+   it enters the code, and the code when the guest writes fpscr. the
+   compiler doesn't know that FPCR changes what an operation gives, so
+   SET_FPSCR has every value go through memory around the switch, which the
+   clobber keeps on its side. */
 #if defined(__aarch64__)
 static ALWAYS_INLINE void recomp_sync_fpcr(uint32_t fpscr) {
     uint64_t fpcr;
     __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
     if (UNLIKELY(((uint32_t)fpcr ^ fpscr) & FPSCR_FZ)) {
         fpcr = (fpcr & ~(uint64_t)FPSCR_FZ) | (uint64_t)(fpscr & FPSCR_FZ);
-        __asm__ __volatile__("msr fpcr, %0" :: "r"(fpcr));
+        __asm__ __volatile__("msr fpcr, %0" :: "r"(fpcr) : "memory");
     }
 }
 
@@ -1043,6 +1046,15 @@ static ALWAYS_INLINE int recomp_held_at(Context *ctx, uint32_t address) {
         ctx->host->svc(ctx, 0x14u); \
         if (UNLIKELY(ctx->exit)) return RECOMP_STOPPED; \
     } \
+    SYNC_IN(); \
+} while (0)
+
+/* a write of fpscr, see recomp_sync_fpcr. */
+#define SET_FPSCR(value) do { \
+    uint32_t fpscr_set_ = (value); \
+    SYNC_OUT(); \
+    *ctx->fpscr = fpscr_set_; \
+    recomp_sync_fpcr(fpscr_set_); \
     SYNC_IN(); \
 } while (0)
 

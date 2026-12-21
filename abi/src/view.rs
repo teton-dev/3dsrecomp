@@ -233,6 +233,9 @@ fn fault(address: usize, write: bool, once: bool) -> Fault {
     }
     // SAFETY: only FaultHandlers are stored there
     let handler: FaultHandler = unsafe { std::mem::transmute::<usize, FaultHandler>(handler) };
+    // the guest's code may have the processor flushing, which the host's
+    // is not to
+    let _flushing = crate::fpcr::Flushing::host();
     match handler(address, write, once) {
         Fault::Once { .. } if !once => {
             log_once("the host let an access through once where it can't be");
@@ -252,8 +255,10 @@ mod a64 {
         pub address: u64,
         pub bytes: usize,
         pub load: Option<Load>,
-        /// the data register, 31 being the zero register.
+        /// the data register, 31 being the zero register, or a vector
+        /// register where vector says, which a load clears above its bytes.
         pub data: usize,
+        pub vector: bool,
         /// the base register and the address it holds after, pre- and
         /// post-indexed forms only, 31 being the stack pointer.
         pub writeback: Option<(usize, u64)>,
@@ -274,13 +279,16 @@ mod a64 {
     /// value with 31 the stack pointer, or none for any other instruction.
     pub fn decode(instruction: u32, register: impl Fn(usize) -> u64) -> Option<Transfer> {
         let field = |at: u32, width: u32| (instruction >> at) & ((1 << width) - 1);
-        // size 111 V 0x opc: the load/store register group, V clear for the
-        // general registers
-        if field(27, 3) != 0b111 || field(26, 1) != 0 || field(25, 1) != 0 {
+        // size 111 V 0x opc: the load/store register group, V set for the
+        // vector registers, which hold the guest's floats
+        if field(27, 3) != 0b111 || field(25, 1) != 0 {
             return None;
         }
+        let vector = field(26, 1) == 1;
         let size = field(30, 2);
         let load = match (field(22, 2), size) {
+            // 16 bytes, no load or store of the guest's
+            (0b10.., _) if vector => return None,
             (0b00, _) => None,
             (0b01, _) => Some(Load::Zero),
             (0b10, 0..=2) => Some(Load::Signed64),
@@ -317,7 +325,7 @@ mod a64 {
             // atomics
             return None;
         };
-        Some(Transfer { address, bytes: 1 << size, load, data: field(0, 5) as usize, writeback })
+        Some(Transfer { address, bytes: 1 << size, load, data: field(0, 5) as usize, vector, writeback })
     }
 
     /// what a load of bytes leaves in its register.
@@ -615,30 +623,58 @@ mod os {
         assert!(std::mem::offset_of!(KernelMachine, reserved) == 288);
     };
 
-    /// reads ESR_EL1 from the kernel's esr_context record in sigcontext.__reserved,
-    /// returning Some(true) for a write data abort (WnR = 1), Some(false) for a
-    /// read data abort (WnR = 0), or None if no esr_context record is present.
+    /// where the contents of the kernel's record of a kind start in
+    /// sigcontext.__reserved, after its magic number and size, if it is
+    /// there and holds len bytes of them.
     #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
-    fn esr_is_write(reserved: &[u8; 4096]) -> Option<bool> {
-        const ESR_MAGIC: u32 = 0x4553_5201;
+    fn record(reserved: &[u8; 4096], kind: u32, len: usize) -> Option<usize> {
+        const HEAD: usize = 8;
+        let word = |at: usize| u32::from_ne_bytes(reserved[at..at + 4].try_into().expect("4 bytes"));
         let mut offset = 0usize;
-        while offset + 8 <= reserved.len() {
-            let magic = u32::from_ne_bytes(reserved[offset..offset + 4].try_into().ok()?);
-            let size = u32::from_ne_bytes(reserved[offset + 4..offset + 8].try_into().ok()?) as usize;
-            if magic == 0 && size == 0 {
-                break;
+        while offset + HEAD <= reserved.len() {
+            let (magic, size) = (word(offset), word(offset + 4) as usize);
+            if size < HEAD || offset + size > reserved.len() {
+                return None;
             }
-            if magic == ESR_MAGIC && size >= 16 && offset + 16 <= reserved.len() {
-                let esr = u64::from_ne_bytes(reserved[offset + 8..offset + 16].try_into().ok()?);
-                // bit 6 of ESR_EL1 for Data Abort is WnR (Write not Read)
-                return Some((esr & (1 << 6)) != 0);
-            }
-            if size < 8 || offset + size > reserved.len() {
-                break;
+            if magic == kind {
+                return (size >= HEAD + len).then_some(offset + HEAD);
             }
             offset += size;
         }
         None
+    }
+
+    /// whether a data abort was a write, by WnR in ESR_EL1, from the
+    /// kernel's esr_context.
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    fn esr_is_write(reserved: &[u8; 4096]) -> Option<bool> {
+        const ESR_MAGIC: u32 = 0x4553_5201;
+        const WRITE_NOT_READ: u64 = 1 << 6;
+        let at = record(reserved, ESR_MAGIC, 8)?;
+        Some(u64::from_ne_bytes(reserved[at..at + 8].try_into().ok()?) & WRITE_NOT_READ != 0)
+    }
+
+    /// where the 32 vector registers are, 16 bytes each, in the kernel's
+    /// fpsimd_context, after fpsr and fpcr.
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    fn vector_registers(reserved: &[u8; 4096]) -> Option<usize> {
+        const FPSIMD_MAGIC: u32 = 0x4650_8001;
+        record(reserved, FPSIMD_MAGIC, 8 + 32 * 16).map(|at| at + 8)
+    }
+
+    /// bytes of memory, any alignment, zero-extended.
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    unsafe fn read(at: *const u8, bytes: usize) -> u64 {
+        let mut value = [0; 8];
+        // SAFETY: as the caller says, that many readable bytes
+        unsafe { std::ptr::copy_nonoverlapping(at, value.as_mut_ptr(), bytes) };
+        u64::from_le_bytes(value)
+    }
+
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    unsafe fn write_bytes(at: *mut u8, bytes: usize, value: u64) {
+        // SAFETY: as the caller says, that many writable bytes
+        unsafe { std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), at, bytes) };
     }
 
     /// whether the host handled a fault at address, with the thread's
@@ -654,12 +690,14 @@ mod os {
         // SAFETY: as the caller says, the kernel's ucontext
         let machine = unsafe { &mut (*context.cast::<KernelContext>()).machine };
         let register = |n: usize| if n == 31 { machine.sp } else { machine.regs[n] };
+        let vectors = vector_registers(&machine.reserved);
         // SAFETY: the instruction that faulted, in code that runs
         let instruction = unsafe { (machine.pc as *const u32).read() };
         // once only for an access inside the page that faulted, which is
         // where it starts then
         let page = address & !(PAGE_SIZE - 1);
         let transfer = a64::decode(instruction, register)
+            .filter(|t| !t.vector || vectors.is_some())
             .filter(|t| t.address as usize & !(PAGE_SIZE - 1) == page && (t.address as usize + t.bytes - 1) & !(PAGE_SIZE - 1) == page);
         let at = transfer.map_or(address, |t| t.address as usize);
         let write = esr_is_write(&machine.reserved).unwrap_or_else(|| transfer.map_or(true, |t| t.load.is_none()));
@@ -668,38 +706,33 @@ mod os {
             super::Fault::Not => false,
             super::Fault::Once { alias, .. } => {
                 let t = transfer.expect("a transfer to let through once");
-                if !alias.is_null() {
-                    // SAFETY: the host says alias holds the page open, and the
-                    // transfer lies inside it
-                    unsafe {
-                        let host = alias.add(t.address as usize & (PAGE_SIZE - 1));
-                        match t.load {
-                            Some(load) => {
-                                let value = match t.bytes {
-                                    1 => host.read() as u64,
-                                    2 => host.cast::<u16>().read_unaligned() as u64,
-                                    4 => host.cast::<u32>().read_unaligned() as u64,
-                                    _ => host.cast::<u64>().read_unaligned(),
-                                };
-                                if t.data != 31 {
-                                    machine.regs[t.data] = a64::loaded(value, t.bytes, load);
-                                }
-                            }
-                            None => {
-                                let value = if t.data == 31 { 0 } else { machine.regs[t.data] };
-                                match t.bytes {
-                                    1 => host.write(value as u8),
-                                    2 => host.cast::<u16>().write_unaligned(value as u16),
-                                    4 => host.cast::<u32>().write_unaligned(value as u32),
-                                    _ => host.cast::<u64>().write_unaligned(value),
-                                }
-                            }
+                // SAFETY: the host says alias holds the page open, and the
+                // transfer lies inside it
+                let host = (!alias.is_null()).then(|| unsafe { alias.add(t.address as usize & (PAGE_SIZE - 1)) });
+                match (t.load, host) {
+                    (Some(load), host) => {
+                        // SAFETY: as above
+                        let value = a64::loaded(host.map_or(0, |host| unsafe { read(host, t.bytes) }), t.bytes, load);
+                        if t.vector {
+                            let at = vectors.expect("vector registers") + t.data * 16;
+                            machine.reserved[at..at + 16].copy_from_slice(&u128::from(value).to_ne_bytes());
+                        } else if t.data != 31 {
+                            machine.regs[t.data] = value;
                         }
                     }
-                } else if let Some(load) = t.load {
-                    if t.data != 31 {
-                        machine.regs[t.data] = a64::loaded(0, t.bytes, load);
+                    (None, Some(host)) => {
+                        let value = if t.vector {
+                            let at = vectors.expect("vector registers") + t.data * 16;
+                            u64::from_ne_bytes(machine.reserved[at..at + 8].try_into().expect("8 bytes"))
+                        } else if t.data == 31 {
+                            0
+                        } else {
+                            machine.regs[t.data]
+                        };
+                        // SAFETY: as above
+                        unsafe { write_bytes(host, t.bytes, value) };
                     }
+                    (None, None) => {}
                 }
                 if let Some((base, value)) = t.writeback {
                     if base == 31 {
@@ -1271,8 +1304,9 @@ mod tests {
     fn a64_transfers_decode() {
         use a64::{decode, loaded, Load, Transfer};
         let register = |n: usize| if n == 31 { 0x7000 } else { n as u64 * 0x100 };
-        let t = |address: u64, bytes: usize, load: Option<Load>, data: usize, writeback: Option<(usize, u64)>| Some(Transfer { address, bytes, load, data, writeback });
-        let cases: [(u32, &str, Option<Transfer>); 21] = [
+        let t = |address: u64, bytes: usize, load: Option<Load>, data: usize, writeback: Option<(usize, u64)>| Some(Transfer { address, bytes, load, data, vector: false, writeback });
+        let v = |address: u64, bytes: usize, load: Option<Load>, data: usize| Some(Transfer { address, bytes, load, data, vector: true, writeback: None });
+        let cases: [(u32, &str, Option<Transfer>); 25] = [
             (0xB861_4A80, "ldr w0, [x20, w1, uxtw]", t(0x1400 + 0x100, 4, Some(Load::Zero), 0, None)),
             (0xB821_4A83, "str w3, [x20, w1, uxtw]", t(0x1500, 4, None, 3, None)),
             (0x3869_6A85, "ldrb w5, [x20, x9]", t(0x1400 + 0x900, 1, Some(Load::Zero), 5, None)),
@@ -1291,7 +1325,11 @@ mod tests {
             (0x78DF_E041, "ldursh w1, [x2, #-2]", t(0x200 - 2, 2, Some(Load::Signed32), 1, None)),
             (0x2940_0440, "ldp w0, w1, [x2]", None),
             (0x885F_7C20, "ldxr w0, [x1]", None),
-            (0xBD40_0020, "ldr s0, [x1]", None),
+            (0xBD40_0020, "ldr s0, [x1]", v(0x100, 4, Some(Load::Zero), 0)),
+            (0xBC21_4A83, "str s3, [x20, w1, uxtw]", v(0x1500, 4, None, 3)),
+            (0xFD40_0422, "ldr d2, [x1, #8]", v(0x108, 8, Some(Load::Zero), 2)),
+            (0x3DC0_0020, "ldr q0, [x1]", None),
+            (0x3D80_0020, "str q0, [x1]", None),
             (0xB820_0041, "ldadd w0, w1, [x2]", None),
             (0xF980_0000, "prfm pldl1keep, [x0]", None),
         ];

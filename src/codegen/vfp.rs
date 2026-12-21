@@ -183,7 +183,7 @@ pub fn register_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bo
         (10 | 11, 7) if (op >> 16) & 0xF == 1 => {
             if !load {
                 let value = if rt == 15 { scope.at(a + 8) } else { format!("ctx->r[{rt}]") };
-                emit!(out, "    {{ uint32_t f_ = {value}; *ctx->fpscr = f_; recomp_sync_fpcr(f_); }}");
+                emit!(out, "    SET_FPSCR({value});");
             } else if rt == 15 {
                 emit!(out, "    {{ uint32_t f = *ctx->fpscr; ctx->n = f >> 31; ctx->z = (f >> 30) & 1; ctx->c = (f >> 29) & 1; ctx->v = (f >> 28) & 1; }}");
             } else {

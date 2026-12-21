@@ -60,6 +60,7 @@ const TURNS: &[&str] = &[
     "SVC_WAIT(",
     "SVC_RELEASE(",
     "INTERPRET(",
+    "SET_FPSCR(",
     "RETURN",
     "JUMP_TO(",
     "VFP_VECTOR(",

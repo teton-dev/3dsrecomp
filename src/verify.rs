@@ -9,6 +9,7 @@ use std::ptr::null_mut;
 
 use zakuro_cpu::{Bus, Cpu, Exit};
 
+use crate::abi::fpcr::{self, Flushing};
 use crate::abi::view::{self, Access, Shared, View};
 use crate::abi::{self, Code, Context, Host, Library};
 
@@ -42,14 +43,14 @@ pub struct Memory {
     read_pages: Vec<*mut u8>,
     write_pages: Vec<*mut u8>,
     view: View,
-    /// what a page no region has reads as, and where writes to it go.
+    /// what a page no region has reads as.
     zeros: Shared,
-    sink: Shared,
+    /// what the pages read and write whose writes the system can't drop.
+    copies: Vec<Shared>,
     /// the pages an access found nothing at, and whether it was a write.
-    /// the interpreter notes each, the code its first, which is where the
-    /// fault handler maps zeros or the sink for the rest.
+    /// both note each kind of access to a page once, see fault.
     faults: BTreeSet<(u32, bool)>,
-    /// pages where zeros or sink was mapped into view by the fault handler.
+    /// pages the fault handler mapped something at, zeros or a copy.
     mapped_faults: BTreeSet<usize>,
 }
 
@@ -67,16 +68,19 @@ impl Mapped {
     }
 }
 
+fn page_of_zeros() -> Shared {
+    Shared::new(PAGE_SIZE).expect("a page of memory for the checks")
+}
+
 impl Memory {
     pub fn new(regions: Vec<Region>) -> Memory {
-        let shared = || Shared::new(PAGE_SIZE).expect("a page of memory for the checks");
         let mut memory = Memory {
             regions: Vec::new(),
             read_pages: vec![null_mut(); 1 << 20],
             write_pages: vec![null_mut(); 1 << 20],
             view: View::new().expect("a view for the code"),
-            zeros: shared(),
-            sink: shared(),
+            zeros: page_of_zeros(),
+            copies: Vec::new(),
             faults: BTreeSet::new(),
             mapped_faults: BTreeSet::new(),
         };
@@ -123,16 +127,24 @@ impl Memory {
         self.faults.clear();
         for page in std::mem::take(&mut self.mapped_faults) {
             self.view.unmap(page * PAGE_SIZE, PAGE_SIZE).expect("a page the fault handler mapped");
+            let at = page * PAGE_SIZE;
+            if let Some(region) = self.regions.iter().find(|r| (r.base as usize..r.base as usize + r.bytes.len()).contains(&at)) {
+                let access = if region.writable { Access::ReadWrite } else { Access::Read };
+                self.view.map(at, &region.bytes, at - region.base as usize, PAGE_SIZE, access).expect("a region's page");
+            }
             // the page past the top of a view is page 0's
             if page == 0 {
                 self.view.unmap(1 << 32, PAGE_SIZE).expect("the page past the top");
             }
         }
+        self.copies.clear();
     }
 
     /// a fault the code made at a host address, in this memory's view or not:
-    /// notes the page, discarding writes to read-only pages and mapping zeros
-    /// or the sink for unmapped pages.
+    /// notes the page and has the access read zeros where no region is, or
+    /// drops the write. a page only written so far stays closed for reads,
+    /// so that the first of those is noted too. where a write can't be
+    /// dropped, it goes to a copy of the page.
     fn fault(&mut self, address: usize, write: bool, once: bool) -> view::Fault {
         let Some(at) = self.view.offset(address) else {
             return view::Fault::Not;
@@ -140,19 +152,32 @@ impl Memory {
         let page = at / PAGE_SIZE;
         let guest_page = (page % (1 << 20)) as u32;
         self.faults.insert((guest_page, write));
-        if write && !self.read_pages[guest_page as usize].is_null() {
-            return if once {
-                view::Fault::Once { page: address & !(PAGE_SIZE - 1), alias: null_mut() }
-            } else {
-                view::Fault::Not
-            };
-        }
-        let (backing, access) = if write { (&self.sink, Access::ReadWrite) } else { (&self.zeros, Access::Read) };
-        if self.view.map(page * PAGE_SIZE, backing, 0, PAGE_SIZE, access).is_ok() {
-            self.mapped_faults.insert(page);
-            view::Fault::Again
+        let bytes = self.read_pages[guest_page as usize];
+        let mapped = if write && !once {
+            let copy = page_of_zeros();
+            if !bytes.is_null() {
+                // SAFETY: a page of a region's, and one just made
+                unsafe { std::ptr::copy_nonoverlapping(bytes, copy.as_ptr(), PAGE_SIZE) };
+            }
+            let mapped = self.view.map(page * PAGE_SIZE, &copy, 0, PAGE_SIZE, Access::ReadWrite);
+            self.copies.push(copy);
+            mapped
+        } else if !write || bytes.is_null() && !self.mapped_faults.contains(&page) {
+            let access = if write { Access::None } else { Access::Read };
+            self.view.map(page * PAGE_SIZE, &self.zeros, 0, PAGE_SIZE, access)
         } else {
-            view::Fault::Not
+            Ok(())
+        };
+        if mapped.is_err() {
+            return view::Fault::Not;
+        }
+        if !write || !once || bytes.is_null() {
+            self.mapped_faults.insert(page);
+        }
+        if write && once {
+            view::Fault::Once { page: address & !(PAGE_SIZE - 1), alias: null_mut() }
+        } else {
+            view::Fault::Again
         }
     }
 
@@ -305,6 +330,7 @@ unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
         run.cpu.regs[15] = address;
         let exit = run.cpu.step(&mut run.memory);
         store(&run.cpu, ctx);
+        fpcr::follow(run.cpu.vfp.fpscr);
         run.fallbacks += 1;
         let step = if ctx.thumb != 0 { 2 } else { 4 };
         if exit.is_some() || ctx.r[15] != address.wrapping_add(step) {
@@ -379,11 +405,14 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
 }
 
 fn interpreted(run: &mut Run) -> Stop {
+    let _flushing = Flushing::guest(run.cpu.vfp.fpscr);
     for _ in 0..LIMIT {
         if run.cpu.regs[15] == RETURN && !run.cpu.cpsr.thumb {
             return Stop::Returned;
         }
-        if let Some(exit) = run.cpu.step(&mut run.memory) {
+        let exit = run.cpu.step(&mut run.memory);
+        fpcr::follow(run.cpu.vfp.fpscr);
+        if let Some(exit) = exit {
             if !goes_through(run, &exit) {
                 return stop(exit);
             }
@@ -407,6 +436,7 @@ unsafe fn recompiled(run: *mut Run, ctx: *mut Context, slice: i32) -> Stop {
     unsafe {
         view::on_fault(on_fault).expect("a handler for faults in the views");
         FAULTING.set(&raw mut (*run).memory);
+        let _flushing = Flushing::guest((*run).cpu.vfp.fpscr);
         let mut left = LIMIT;
         let stop = loop {
             if (*ctx).r[15] == RETURN && (*ctx).thumb == 0 {
@@ -439,6 +469,7 @@ unsafe fn recompiled(run: *mut Run, ctx: *mut Context, slice: i32) -> Stop {
             load(ctx, &mut run.cpu);
             let exit = run.cpu.step(&mut run.memory);
             store(&run.cpu, ctx);
+            fpcr::follow(run.cpu.vfp.fpscr);
             left -= 1;
             run.interpreted += 1;
             if let Some(exit) = exit {
@@ -504,7 +535,11 @@ fn differences(a: &Run, b: &Run, ctx: &Context) -> Vec<String> {
     if let Some(address) = a.memory.first_difference(&b.memory) {
         found.push(format!("memory at {address:08X}"));
     }
-    if a.memory.faults != b.memory.faults {
+    // an instruction of the host's that reads a page and writes it, which
+    // x86-64 has the compiler make of a load and a store, faults as a write
+    // alone
+    let covered = |fault: &(u32, bool)| b.memory.faults.contains(&(fault.0, true));
+    if !b.memory.faults.is_subset(&a.memory.faults) || !a.memory.faults.difference(&b.memory.faults).all(covered) {
         found.push(format!("faults on {:X?} against {:X?}", a.memory.faults, b.memory.faults));
     }
     found
@@ -646,7 +681,12 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
         cpu.cpsr.c = flags & 4 != 0;
         cpu.cpsr.v = flags & 8 != 0;
         for register in 0..32 {
-            cpu.vfp.regs[register] = ((random.next() % 20_000) as f32 / 100.0 - 100.0).to_bits();
+            // some are subnormal, as singles and in a double's top half,
+            // where flushing to zero counts
+            cpu.vfp.regs[register] = match random.next() % 8 {
+                0 => random.next() & 0x800F_FFFF,
+                _ => ((random.next() % 20_000) as f32 / 100.0 - 100.0).to_bits(),
+            };
         }
         // half the runs start on short vectors of some length and stride,
         // with flush to zero on or off
