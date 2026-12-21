@@ -73,3 +73,37 @@ fn write(fpcr: u64) {
     // SAFETY: a register user code can write, which only FZ changes in
     unsafe { std::arch::asm!("msr fpcr, {}", in(reg) fpcr, options(nostack, preserves_flags)) };
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    use std::hint::black_box;
+
+    /// whether the processor flushes, by a subnormal product and by a
+    /// subnormal operand.
+    fn flushes() -> bool {
+        let product = black_box(f32::MIN_POSITIVE) * black_box(0.5);
+        let doubled = black_box(f32::from_bits(0x0040_0000)) * black_box(2.0);
+        assert_eq!(product == 0.0, doubled == 0.0);
+        product == 0.0
+    }
+
+    #[test]
+    fn the_processor_flushes_for_the_guest_and_not_for_the_host() {
+        assert!(!flushes());
+        {
+            let _guest = Flushing::guest(FZ);
+            assert!(flushes());
+            {
+                let _host = Flushing::host();
+                assert!(!flushes());
+            }
+            assert!(flushes(), "the guest's again after the host's code");
+            follow(!FZ);
+            assert!(!flushes(), "the guest turned it off");
+            follow(FZ);
+            assert!(flushes());
+        }
+        assert!(!flushes(), "as it was before the guest");
+    }
+}

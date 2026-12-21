@@ -1127,7 +1127,8 @@ mod tests {
     use super::*;
 
     /// a page mapped twice holds the same bytes at both, and unmapping part
-    /// of a mapping leaves the rest.
+    /// of a mapping leaves the rest. volatile, as the compiler takes the
+    /// addresses for different memory and reorders what isn't.
     #[test]
     fn pages_mapped_twice_share_their_bytes() {
         let shared = Shared::new(16 * PAGE_SIZE).unwrap();
@@ -1136,23 +1137,23 @@ mod tests {
         view.map(0x2000_0000, &shared, 0, 8 * PAGE_SIZE, Access::Read).unwrap();
         // SAFETY: pages just mapped
         unsafe {
-            *view.base().add(0x1000_0004) = 7;
-            assert_eq!(*view.base().add(0x2000_0004), 7);
-            assert_eq!(*shared.as_ptr().add(4), 7);
+            view.base().add(0x1000_0004).write_volatile(7);
+            assert_eq!(view.base().add(0x2000_0004).read_volatile(), 7);
+            assert_eq!(shared.as_ptr().add(4).read_volatile(), 7);
         }
         view.unmap(0x1000_2000, 2 * PAGE_SIZE).unwrap();
         // SAFETY: pages still mapped, either side of those unmapped
         unsafe {
-            *view.base().add(0x1000_1000) = 1;
-            *view.base().add(0x1000_4000) = 4;
-            assert_eq!(*shared.as_ptr().add(0x1000), 1);
-            assert_eq!(*shared.as_ptr().add(0x4000), 4);
+            view.base().add(0x1000_1000).write_volatile(1);
+            view.base().add(0x1000_4000).write_volatile(4);
+            assert_eq!(shared.as_ptr().add(0x1000).read_volatile(), 1);
+            assert_eq!(shared.as_ptr().add(0x4000).read_volatile(), 4);
         }
         // and the hole takes a mapping a page at a time
         view.map(0x1000_3000, &shared, 15 * PAGE_SIZE, PAGE_SIZE, Access::ReadWrite).unwrap();
         // SAFETY: as above
         unsafe {
-            *view.base().add(0x1000_3000) = 9;
+            view.base().add(0x1000_3000).write_volatile(9);
             assert_eq!(*shared.as_ptr().add(15 * PAGE_SIZE), 9);
         }
     }
@@ -1240,6 +1241,8 @@ mod tests {
     static VIEW: std::sync::Mutex<Option<View>> = std::sync::Mutex::new(None);
     /// where the page the handler lets through once is open, 0 for none.
     static ALIAS: AtomicUsize = AtomicUsize::new(0);
+    /// ALIAS where the handler has the access done nowhere, a write dropped.
+    const DROPPED: usize = 1;
 
     /// opens the page that faulted, as a host would after handling it, or
     /// lets the access through once where ALIAS says and it can.
@@ -1252,12 +1255,59 @@ mod tests {
         FAULTS.fetch_add(1, Ordering::SeqCst);
         let alias = ALIAS.load(Ordering::SeqCst);
         if alias != 0 && once {
+            let alias = if alias == DROPPED { 0 } else { alias };
             return Fault::Once { page: address & !(PAGE_SIZE - 1), alias: alias as *mut u8 };
         }
         match view.protect(at & !(PAGE_SIZE - 1), PAGE_SIZE, Access::ReadWrite) {
             Ok(()) => Fault::Again,
             Err(_) => Fault::Not,
         }
+    }
+
+    /// loads and stores of vector registers the handler does itself, as
+    /// floats use: closed is the page, held its memory.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn vector_registers_go_through_once(closed: *mut u8, held: *mut u8) {
+        use std::arch::asm;
+        let faults = FAULTS.load(Ordering::SeqCst);
+        let (at, held) = (closed.wrapping_add(0x40), held.wrapping_add(0x40).cast::<u64>());
+        // the guest's flushing is back after the handler, which runs without
+        let _flushing = crate::fpcr::Flushing::guest(crate::fpcr::FZ);
+        // SAFETY: as the caller says, all within the page
+        unsafe {
+            held.write(u64::MAX);
+            asm!("str s5, [{at}]", at = in(reg) at, in("v5") 0x1122_3344_5566_7788_u64);
+            assert_eq!(held.read(), 0xFFFF_FFFF_5566_7788, "4 bytes and no more");
+            asm!("str d5, [{at}]", at = in(reg) at, in("v5") 0x1122_3344_5566_7788_u64);
+            assert_eq!(held.read(), 0x1122_3344_5566_7788);
+
+            // a load clears the rest of its register and leaves the others
+            let (mut low, mut high): (u64, u64);
+            let (before, after): (u64, u64);
+            asm!(
+                "movi v4.16b, #0xAA", "movi v5.16b, #0xFF", "movi v6.16b, #0xBB",
+                "ldr s5, [{at}]",
+                "mov {low}, v5.d[0]", "mov {high}, v5.d[1]", "mov {before}, v4.d[1]", "mov {after}, v6.d[0]",
+                at = in(reg) at, low = out(reg) low, high = out(reg) high, before = out(reg) before, after = out(reg) after,
+                out("v4") _, out("v5") _, out("v6") _,
+            );
+            assert_eq!((low, high), (0x5566_7788, 0));
+            assert_eq!((before, after), (0xAAAA_AAAA_AAAA_AAAA, 0xBBBB_BBBB_BBBB_BBBB));
+            let mut next = at;
+            asm!(
+                "movi v5.16b, #0xFF", "ldr d5, [{next}], #8", "mov {low}, v5.d[0]", "mov {high}, v5.d[1]",
+                next = inout(reg) next, low = out(reg) low, high = out(reg) high, out("v5") _,
+            );
+            assert_eq!((low, high, next), (0x1122_3344_5566_7788, 0, at.wrapping_add(8)));
+
+            let alias = ALIAS.swap(DROPPED, Ordering::SeqCst);
+            asm!("str s5, [{at}]", "str d5, [{at}]", at = in(reg) at, in("v5") 0_u64);
+            assert_eq!(held.read(), 0x1122_3344_5566_7788, "both dropped");
+            ALIAS.store(alias, Ordering::SeqCst);
+        }
+        assert_eq!(FAULTS.load(Ordering::SeqCst) - faults, 6);
+        let product = std::hint::black_box(f32::MIN_POSITIVE) * std::hint::black_box(0.5);
+        assert_eq!(product, 0.0, "the guest's flushing after the faults");
     }
 
     /// an access to a page it can't reach goes to the handler, and goes
@@ -1293,6 +1343,11 @@ mod tests {
                 assert_eq!(shared.as_ptr().add(0x2008).cast::<u32>().read(), 0x1234_5678);
             }
             assert_eq!(FAULTS.load(Ordering::SeqCst), 2, "the page stayed closed between the two accesses");
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: the page let through once, and the memory it is of
+            unsafe {
+                vector_registers_go_through_once(base.add(0x0800_2000), shared.as_ptr().add(0x2000));
+            }
             ALIAS.store(0, Ordering::SeqCst);
         }
         *VIEW.lock().unwrap() = None;
